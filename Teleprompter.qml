@@ -24,6 +24,7 @@ Item {
   property bool settingsLoaded: false
   property bool remapping: false
   property bool closeRecoveryAttempted: false
+  property bool dragLayerReady: false
 
   property real scrollSpeed: 18
   readonly property real minSpeed: 2
@@ -63,6 +64,58 @@ Item {
 
   readonly property var activeScreen: resolveScreen(root.pinnedMonitor !== "" ? root.pinnedMonitor : root.sessionMonitorName)
   readonly property string activeScreenName: activeScreen ? String(activeScreen.name || "") : ""
+  readonly property bool panelVisible: root.opened && !root.remapping && root.activeScreen !== null
+
+  readonly property int edgePad: 16
+  readonly property int topPad: 12
+  readonly property int stageW: dragStage.width > 0 ? dragStage.width : (activeScreen ? activeScreen.width : 1366)
+  readonly property int stageH: dragStage.height > 0 ? dragStage.height : (activeScreen ? activeScreen.height : 768)
+  readonly property int multiScreenExtraHeight: Quickshell.screens.length > 1 ? 28 : 0
+  readonly property int settingsExtraHeight: (!root.editing && root.settingsOpen) ? (68 + multiScreenExtraHeight) : 0
+
+  property int cardW: {
+    const availW = Math.max(240, stageW - edgePad * 2)
+    return Math.min(root.panelWidth, availW)
+  }
+  property int cardH: {
+    const availH = Math.max(110, stageH - edgePad * 2)
+    const desiredH = (root.editing ? Math.max(260, root.panelHeight) : root.panelHeight) + settingsExtraHeight
+    return Math.min(desiredH, availH)
+  }
+  property int cardX: {
+    const maxX = Math.max(0, stageW - cardW)
+    if (root.posAnchor === "top-left" || root.posAnchor === "bottom-left") return Math.min(maxX, edgePad)
+    if (root.posAnchor === "top-right" || root.posAnchor === "bottom-right") return Math.max(0, maxX - edgePad)
+    if (root.posAnchor === "top-center" || root.posAnchor === "center" || root.posAnchor === "bottom-center") return Math.round(maxX / 2)
+    if (stageInput.mode === "drag" && root.posX >= 0) return root.clamp(root.posX, 0, maxX)
+    if (root.posRelX >= 0) return root.clamp(Math.round(root.posRelX * maxX), 0, maxX)
+    return root.posX >= 0 ? root.clamp(root.posX, 0, maxX) : Math.round(maxX / 2)
+  }
+  property int cardY: {
+    const maxY = Math.max(0, stageH - cardH)
+    if (root.posAnchor === "top-left" || root.posAnchor === "top-center" || root.posAnchor === "top-right") return Math.min(maxY, topPad)
+    if (root.posAnchor === "bottom-left" || root.posAnchor === "bottom-center" || root.posAnchor === "bottom-right") return Math.max(0, maxY - edgePad)
+    if (root.posAnchor === "center") return Math.round(maxY / 2)
+    if (stageInput.mode === "drag" || root.posRelY < 0) return root.clamp(root.posY, 0, maxY)
+    return root.clamp(Math.round(root.posRelY * maxY), 0, maxY)
+  }
+
+  Behavior on cardX {
+    enabled: root.layoutTransitionsReady && stageInput.mode === ""
+    NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+  }
+  Behavior on cardY {
+    enabled: root.layoutTransitionsReady && stageInput.mode === ""
+    NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+  }
+  Behavior on cardW {
+    enabled: root.layoutTransitionsReady && stageInput.mode !== "resize"
+    NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+  }
+  Behavior on cardH {
+    enabled: root.layoutTransitionsReady && stageInput.mode !== "resize"
+    NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
+  }
 
   readonly property var sizePresets: [
     { id: "S", alias: "compact", w: 520, h: 155 },
@@ -526,10 +579,22 @@ Item {
     scrollTimer.resetScroll()
   }
 
+  // Keep the no_screen_share layer strictly sized to `card` so Hyprland does not
+  // redact the entire display during screenshots or screen recordings.
   PanelWindow {
     id: panel
-    visible: root.opened && !root.remapping && root.activeScreen !== null
+    visible: root.panelVisible
     screen: root.activeScreen
+
+    onVisibleChanged: {
+      if (visible) {
+        Qt.callLater(function() {
+          if (panel.visible) root.dragLayerReady = true
+        })
+      } else {
+        root.dragLayerReady = false
+      }
+    }
 
     // Recover if the compositor closes this layer surface when its monitor disconnects.
     onClosed: {
@@ -549,25 +614,690 @@ Item {
 
     anchors {
       top: true
+      left: true
+    }
+    margins {
+      top: root.cardY
+      left: root.cardX
+    }
+    implicitWidth: root.cardW
+    implicitHeight: root.cardH
+
+    Rectangle {
+      id: card
+      anchors.fill: parent
+      radius: 16
+      color: Qt.rgba(root.bg.r, root.bg.g, root.bg.b, root.bgOpacity)
+      border.width: 1
+      border.color: Qt.rgba(root.borderCol.r, root.borderCol.g, root.borderCol.b, 0.6)
+      clip: true
+
+      RowLayout {
+        id: controls
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.margins: 10
+        spacing: 4
+        height: 28
+
+        Text {
+          textFormat: Text.PlainText
+          text: root.editing
+            ? ("⠿ Edit (" + root.wordCount(scriptEditor.text) + "w)")
+            : "⠿ Teleprompter"
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.7)
+          font.family: Commons.Style.font.family
+          font.pixelSize: 12
+          font.weight: Font.Medium
+          Layout.alignment: Qt.AlignVCenter
+        }
+
+        Text {
+          visible: !root.editing && card.width >= 570
+          textFormat: Text.PlainText
+          text: {
+            const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
+            const remPx = Math.max(0, maxY - scrollFlick.contentY)
+            return "~" + root.formatDuration(remPx / Math.max(1, root.scrollSpeed))
+          }
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.45)
+          font.family: Commons.Style.font.family
+          font.pixelSize: 11
+          Layout.alignment: Qt.AlignVCenter
+        }
+
+        Item {
+          id: headerDragSpacer
+          Layout.fillWidth: true
+          Layout.preferredHeight: 1
+        }
+
+        ControlButton {
+          visible: !root.editing
+          buttonWidth: 50
+          label: root.countdownValue > 0 ? (root.countdownValue + "s…") : (root.playing ? "Pause" : "Scroll")
+          active: root.playing || root.countdownValue > 0
+          onClicked: root.togglePlay()
+        }
+
+        ControlButton {
+          visible: !root.editing
+          buttonWidth: 20
+          fontSize: 13
+          label: "-"
+          onClicked: root.setSpeed(root.scrollSpeed - root.speedStep)
+        }
+
+        // Bound directly to root.scrollSpeed so drag, wheel, and +/- stay in sync.
+        Item {
+          id: speedSlider
+          visible: !root.editing
+          Layout.preferredWidth: 68
+          Layout.preferredHeight: 24
+
+          readonly property real ratio: root.clamp((root.scrollSpeed - root.minSpeed) / (root.maxSpeed - root.minSpeed), 0, 1)
+
+          Rectangle {
+            id: track
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 6
+            anchors.rightMargin: 6
+            height: 4
+            radius: 2
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
+
+            Rectangle {
+              width: speedSlider.ratio * parent.width
+              height: parent.height
+              radius: 2
+              color: root.accentCol
+            }
+          }
+
+          Rectangle {
+            id: handle
+            width: 12
+            height: 12
+            radius: 6
+            anchors.verticalCenter: parent.verticalCenter
+            x: track.x + speedSlider.ratio * track.width - width / 2
+            color: sliderArea.containsMouse || sliderArea.pressed ? root.accentCol : root.fg
+            scale: sliderArea.pressed ? 1.15 : 1.0
+
+            Behavior on scale {
+              NumberAnimation { duration: Commons.Style.duration(100) }
+            }
+          }
+
+          MouseArea {
+            id: sliderArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            preventStealing: true
+
+            function updateFromX(mouseX) {
+              const localX = root.clamp(mouseX - track.x, 0, track.width)
+              const frac = track.width > 0 ? (localX / track.width) : 0
+              root.setSpeed(root.minSpeed + frac * (root.maxSpeed - root.minSpeed))
+            }
+
+            onPressed: function(mouse) { updateFromX(mouse.x) }
+            onPositionChanged: function(mouse) {
+              if (pressed) updateFromX(mouse.x)
+            }
+            onWheel: function(wheel) {
+              const delta = wheel.angleDelta.y > 0 ? root.speedStep : -root.speedStep
+              root.setSpeed(root.scrollSpeed + delta)
+              wheel.accepted = true
+            }
+          }
+        }
+
+        ControlButton {
+          visible: !root.editing
+          buttonWidth: 20
+          fontSize: 13
+          label: "+"
+          onClicked: root.setSpeed(root.scrollSpeed + root.speedStep)
+        }
+
+        Text {
+          visible: !root.editing && card.width >= 570
+          textFormat: Text.PlainText
+          text: Math.round(root.scrollSpeed) + "px/s"
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.7)
+          font.family: Commons.Style.font.family
+          font.pixelSize: 11
+          Layout.preferredWidth: 38
+          Layout.alignment: Qt.AlignVCenter
+        }
+
+        ControlButton {
+          visible: !root.editing
+          buttonWidth: 32
+          label: "Top"
+          onClicked: root.resetToTop()
+        }
+
+        ControlButton {
+          visible: !root.editing
+          buttonWidth: 26
+          fontSize: 12
+          label: "⚙"
+          active: root.settingsOpen
+          onClicked: root.settingsOpen = !root.settingsOpen
+        }
+
+        ControlButton {
+          visible: root.editing
+          buttonWidth: 42
+          label: "Clear"
+          onClicked: {
+            scriptEditor.text = ""
+            scriptEditor.forceActiveFocus()
+          }
+        }
+
+        ControlButton {
+          visible: root.editing
+          buttonWidth: 48
+          label: "Cancel"
+          onClicked: root.cancelEdit()
+        }
+
+        ControlButton {
+          buttonWidth: 38
+          label: root.editing ? "Save" : "Edit"
+          active: root.editing
+          onClicked: {
+            if (root.editing) root.saveScript(scriptEditor.text)
+            else root.enterEditMode()
+          }
+        }
+
+        ControlButton {
+          buttonWidth: 22
+          label: "✕"
+          onClicked: root.dismiss()
+        }
+      }
+
+      Rectangle {
+        id: progressTrack
+        visible: !root.editing
+        anchors.top: controls.bottom
+        anchors.topMargin: 4
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        height: 2
+        radius: 1
+        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
+
+        Rectangle {
+          height: parent.height
+          radius: 1
+          color: root.accentCol
+          width: {
+            const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
+            if (maxY <= 0) return 0
+            return parent.width * root.clamp(scrollFlick.contentY / maxY, 0, 1)
+          }
+        }
+      }
+
+      ColumnLayout {
+        id: settingsDrawer
+        visible: !root.editing && root.settingsOpen
+        anchors.top: progressTrack.bottom
+        anchors.topMargin: 6
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        spacing: 4
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 4
+
+          Text {
+            textFormat: Text.PlainText
+            text: "Size"
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
+            font.family: Commons.Style.font.family
+            font.pixelSize: 10
+            Layout.preferredWidth: 26
+          }
+
+          Repeater {
+            model: root.sizePresets
+            delegate: ControlButton {
+              id: sizeBtn
+              required property var modelData
+              buttonWidth: 24
+              label: sizeBtn.modelData.id
+              active: root.panelWidth === sizeBtn.modelData.w && root.panelHeight === sizeBtn.modelData.h
+              onClicked: root.applySizePreset(sizeBtn.modelData.id)
+            }
+          }
+
+          Item { Layout.preferredWidth: 6 }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "Place"
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
+            font.family: Commons.Style.font.family
+            font.pixelSize: 10
+            Layout.preferredWidth: 28
+          }
+
+          Repeater {
+            model: root.placementPresets
+            delegate: ControlButton {
+              id: placeBtn
+              required property var modelData
+              buttonWidth: 24
+              label: placeBtn.modelData.label
+              active: root.posAnchor === placeBtn.modelData.id
+              onClicked: root.applyPlacement(placeBtn.modelData.id)
+            }
+          }
+
+          Item { Layout.fillWidth: true }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 4
+
+          Text {
+            textFormat: Text.PlainText
+            text: "Text"
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
+            font.family: Commons.Style.font.family
+            font.pixelSize: 10
+            Layout.preferredWidth: 26
+          }
+
+          ControlButton { buttonWidth: 26; label: "A-"; onClicked: root.setFontSize(root.fontSize - 2) }
+          Text {
+            textFormat: Text.PlainText
+            text: root.fontSize + "px"
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.75)
+            font.family: Commons.Style.font.family
+            font.pixelSize: 10
+            horizontalAlignment: Text.AlignHCenter
+            Layout.preferredWidth: 28
+          }
+          ControlButton { buttonWidth: 26; label: "A+"; onClicked: root.setFontSize(root.fontSize + 2) }
+
+          Item { Layout.preferredWidth: 6 }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "Bg"
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
+            font.family: Commons.Style.font.family
+            font.pixelSize: 10
+          }
+          ControlButton { buttonWidth: 36; label: Math.round(root.bgOpacity * 100) + "%"; onClicked: root.cycleOpacity() }
+
+          Item { Layout.preferredWidth: 6 }
+
+          ControlButton {
+            buttonWidth: 34
+            label: "3s"
+            active: root.countdownEnabled
+            onClicked: {
+              root.countdownEnabled = !root.countdownEnabled
+              root.scheduleSaveSettings()
+            }
+          }
+
+          ControlButton {
+            buttonWidth: 44
+            label: "Mirror"
+            active: root.mirrored
+            onClicked: {
+              root.mirrored = !root.mirrored
+              root.scheduleSaveSettings()
+            }
+          }
+
+          ControlButton {
+            buttonWidth: 44
+            label: "Guide"
+            active: root.showGuide
+            onClicked: {
+              root.showGuide = !root.showGuide
+              root.scheduleSaveSettings()
+            }
+          }
+
+          Item { Layout.fillWidth: true }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "v" + root.pluginVersion
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.4)
+            font.family: Commons.Style.font.family
+            font.pixelSize: 10
+          }
+        }
+
+        RowLayout {
+          visible: Quickshell.screens.length > 1
+          Layout.fillWidth: true
+          spacing: 4
+
+          Text {
+            textFormat: Text.PlainText
+            text: "Disp"
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
+            font.family: Commons.Style.font.family
+            font.pixelSize: 10
+            Layout.preferredWidth: 26
+          }
+
+          ControlButton {
+            buttonWidth: 36
+            label: "Auto"
+            active: root.pinnedMonitor === ""
+            onClicked: root.selectMonitor("auto")
+          }
+
+          Repeater {
+            model: Quickshell.screens
+            delegate: ControlButton {
+              id: screenBtn
+              required property var modelData
+              readonly property string screenName: String(screenBtn.modelData.name || "")
+              buttonWidth: Math.max(42, screenName.length * 7 + 14)
+              label: screenName
+              active: root.pinnedMonitor === screenName || (root.pinnedMonitor === "" && root.activeScreenName === screenName)
+              onClicked: root.selectMonitor(screenName)
+            }
+          }
+
+          Item { Layout.fillWidth: true }
+        }
+      }
+
+      Rectangle {
+        id: readingGuide
+        visible: !root.editing && root.showGuide
+        anchors.top: root.settingsOpen ? settingsDrawer.bottom : progressTrack.bottom
+        anchors.topMargin: 18
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 10
+        anchors.rightMargin: 14
+        height: Math.round(root.fontSize * 1.35) + 8
+        radius: 8
+        color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, root.playing ? 0.10 : 0.05)
+
+        Rectangle {
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          width: 3
+          height: parent.height - 8
+          radius: 1.5
+          color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, root.playing ? 0.9 : 0.45)
+        }
+      }
+
+      Flickable {
+        id: scrollFlick
+        visible: !root.editing
+        anchors.top: root.settingsOpen ? settingsDrawer.bottom : progressTrack.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 12
+        anchors.leftMargin: 22
+        anchors.rightMargin: 18
+        anchors.bottomMargin: 16
+        anchors.topMargin: 6
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        contentWidth: width
+        contentHeight: promptText.height + height * 0.65
+
+        onContentYChanged: {
+          if (!scrollTimer.applyingTick) {
+            scrollTimer.scrollPos = contentY
+          }
+        }
+
+        TapHandler {
+          onTapped: root.togglePlay()
+        }
+
+        WheelHandler {
+          acceptedModifiers: Qt.ControlModifier
+          onWheel: function(event) {
+            root.setFontSize(root.fontSize + (event.angleDelta.y > 0 ? 2 : -2))
+            event.accepted = true
+          }
+        }
+
+        WheelHandler {
+          acceptedModifiers: Qt.AltModifier
+          onWheel: function(event) {
+            root.setBgOpacity(root.bgOpacity + (event.angleDelta.y > 0 ? 0.05 : -0.05))
+            event.accepted = true
+          }
+        }
+
+        Text {
+          id: promptText
+          y: 14
+          width: scrollFlick.width
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          text: root.scriptText
+          color: root.fg
+          font.family: Commons.Style.font.family
+          font.pixelSize: root.fontSize
+          font.weight: Font.Medium
+          lineHeight: 1.35
+          transform: Scale {
+            xScale: root.mirrored ? -1 : 1
+            origin.x: promptText.width / 2
+          }
+        }
+      }
+
+      Rectangle {
+        id: countdownOverlay
+        visible: !root.editing && root.countdownValue > 0
+        anchors.centerIn: scrollFlick
+        width: 64
+        height: 64
+        radius: 32
+        color: Qt.rgba(root.bg.r, root.bg.g, root.bg.b, 0.92)
+        border.width: 2
+        border.color: root.accentCol
+
+        Text {
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: String(root.countdownValue)
+          color: root.accentCol
+          font.family: Commons.Style.font.family
+          font.pixelSize: 28
+          font.bold: true
+        }
+      }
+
+      ScrollView {
+        visible: root.editing
+        anchors.top: controls.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 12
+        anchors.bottomMargin: 16
+        anchors.topMargin: 6
+        clip: true
+
+        TextArea {
+          id: scriptEditor
+          color: root.fg
+          font.family: Commons.Style.font.family
+          font.pixelSize: 14
+          wrapMode: TextEdit.Wrap
+          padding: 10
+          selectByMouse: true
+          background: Rectangle {
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+            border.width: 1
+            border.color: Qt.rgba(root.borderCol.r, root.borderCol.g, root.borderCol.b, 0.35)
+            radius: 8
+          }
+          Keys.onEscapePressed: root.cancelEdit()
+          Keys.onPressed: function(event) {
+            if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_S || event.key === Qt.Key_Return)) {
+              root.saveScript(scriptEditor.text)
+              event.accepted = true
+            }
+          }
+        }
+      }
+
+      // Visual grip only; pointer handling lives in dragWindow.
+      Item {
+        id: resizeHandle
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        width: 18
+        height: 18
+        opacity: (stageInput.mode === "resize" || stageInput.hoveredResize) ? 0.9 : 0.35
+
+        Rectangle {
+          width: 9
+          height: 1.5
+          radius: 0.75
+          color: root.fg
+          rotation: -45
+          anchors.centerIn: parent
+          anchors.horizontalCenterOffset: 2
+          anchors.verticalCenterOffset: 2
+        }
+
+        Rectangle {
+          width: 5
+          height: 1.5
+          radius: 0.75
+          color: root.fg
+          rotation: -45
+          anchors.centerIn: parent
+          anchors.horizontalCenterOffset: 4
+          anchors.verticalCenterOffset: 4
+        }
+      }
+
+      Timer {
+        id: scrollTimer
+        interval: 16
+        repeat: true
+        running: root.opened && root.playing && !root.editing
+
+        property real scrollPos: 0
+        property double lastTickMs: 0
+        property bool applyingTick: false
+
+        function resetScroll() {
+          scrollPos = 0
+          applyingTick = true
+          scrollFlick.contentY = 0
+          applyingTick = false
+        }
+
+        onRunningChanged: {
+          if (running) {
+            scrollPos = scrollFlick.contentY
+            lastTickMs = Date.now()
+          }
+        }
+
+        onTriggered: {
+          const now = Date.now()
+          const dtSec = root.clamp((now - lastTickMs) / 1000.0, 0.001, 0.1)
+          lastTickMs = now
+
+          const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
+          if (scrollPos < maxY) {
+            scrollPos = Math.min(maxY, scrollPos + root.scrollSpeed * dtSec)
+            applyingTick = true
+            scrollFlick.contentY = scrollPos
+            applyingTick = false
+          } else {
+            root.playing = false
+          }
+        }
+      }
+    }
+  }
+
+  // Stationary, fully transparent helper layer without no_screen_share that catches
+  // only the header drag strip and resize corner so moving `panel` never causes pointer oscillation.
+  PanelWindow {
+    id: dragWindow
+    visible: root.panelVisible && root.dragLayerReady
+    screen: root.activeScreen
+
+    WlrLayershell.namespace: "omarchy-teleprompter-drag"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    exclusionMode: ExclusionMode.Ignore
+    color: "transparent"
+
+    anchors {
+      top: true
       bottom: true
       left: true
       right: true
     }
 
-    mask: Region {
-      item: panel.visible ? (stageInput.pressed && stageInput.mode !== "" ? screenStage : card) : null
+    mask: stageInput.pressed && stageInput.mode !== "" ? null : idleInputMask
+
+    Region {
+      id: idleInputMask
+      item: root.panelVisible ? dragZoneProxy : null
+      Region { item: root.panelVisible ? resizeZoneProxy : null }
     }
 
     Item {
-      id: screenStage
+      id: dragStage
       anchors.fill: parent
 
-      // Keep drag/resize input in stationary full-screen coordinates behind `card` so
-      // moving `card` never shifts the MouseArea origin and causes Wayland pointer jitter.
+      Item {
+        id: dragZoneProxy
+        x: root.cardX
+        y: root.cardY
+        width: Math.max(100, controls.x + headerDragSpacer.x + headerDragSpacer.width)
+        height: 42
+      }
+
+      Item {
+        id: resizeZoneProxy
+        x: root.cardX + root.cardW - 20
+        y: root.cardY + root.cardH - 20
+        width: 20
+        height: 20
+      }
+
       MouseArea {
         id: stageInput
         anchors.fill: parent
-        z: pressed && mode !== "" ? 100 : 0
         hoverEnabled: true
         preventStealing: true
 
@@ -576,20 +1306,23 @@ Item {
         property point startCardPos: Qt.point(0, 0)
         property size startCardSize: Qt.size(0, 0)
 
+        readonly property bool hoveredResize: containsMouse && inResizeZone(mouseX, mouseY)
+        readonly property bool hoveredDrag: containsMouse && inDragZone(mouseX, mouseY)
+
         function inResizeZone(mx, my) {
-          return mx >= card.x + card.width - 20 && mx <= card.x + card.width
-            && my >= card.y + card.height - 20 && my <= card.y + card.height
+          return mx >= resizeZoneProxy.x && mx <= resizeZoneProxy.x + resizeZoneProxy.width
+            && my >= resizeZoneProxy.y && my <= resizeZoneProxy.y + resizeZoneProxy.height
         }
 
         function inDragZone(mx, my) {
-          return mx >= card.x && mx <= card.x + card.width
-            && my >= card.y && my <= card.y + 42
+          return mx >= dragZoneProxy.x && mx <= dragZoneProxy.x + dragZoneProxy.width
+            && my >= dragZoneProxy.y && my <= dragZoneProxy.y + dragZoneProxy.height
         }
 
         cursorShape: {
           if (mode === "drag") return Qt.ClosedHandCursor
-          if (mode === "resize" || inResizeZone(mouseX, mouseY)) return Qt.SizeFDiagCursor
-          if (inDragZone(mouseX, mouseY)) return Qt.SizeAllCursor
+          if (mode === "resize" || hoveredResize) return Qt.SizeFDiagCursor
+          if (hoveredDrag) return Qt.SizeAllCursor
           return Qt.ArrowCursor
         }
 
@@ -597,17 +1330,17 @@ Item {
           if (inResizeZone(mouse.x, mouse.y)) {
             mode = "resize"
             startCursor = Qt.point(mouse.x, mouse.y)
-            startCardSize = Qt.size(card.width, card.height)
+            startCardSize = Qt.size(root.cardW, root.cardH)
           } else if (inDragZone(mouse.x, mouse.y)) {
             mode = "drag"
             startCursor = Qt.point(mouse.x, mouse.y)
-            startCardPos = Qt.point(card.x, card.y)
-            root.posX = Math.round(card.x)
-            root.posY = Math.round(card.y)
-            const maxX = Math.max(1, screenStage.width - card.width)
-            const maxY = Math.max(1, screenStage.height - card.height)
-            root.posRelX = root.clamp(card.x / maxX, 0, 1)
-            root.posRelY = root.clamp(card.y / maxY, 0, 1)
+            startCardPos = Qt.point(root.cardX, root.cardY)
+            root.posX = root.cardX
+            root.posY = root.cardY
+            const maxX = Math.max(1, dragStage.width - root.cardW)
+            const maxY = Math.max(1, dragStage.height - root.cardH)
+            root.posRelX = root.clamp(root.cardX / maxX, 0, 1)
+            root.posRelY = root.clamp(root.cardY / maxY, 0, 1)
             root.posAnchor = "custom"
           } else {
             mode = ""
@@ -618,8 +1351,8 @@ Item {
         onPositionChanged: function(mouse) {
           if (!pressed || mode === "") return
           if (mode === "drag") {
-            const maxX = Math.max(0, screenStage.width - card.width)
-            const maxY = Math.max(0, screenStage.height - card.height)
+            const maxX = Math.max(0, dragStage.width - root.cardW)
+            const maxY = Math.max(0, dragStage.height - root.cardH)
             const nextX = root.clamp(Math.round(startCardPos.x + (mouse.x - startCursor.x)), 0, maxX)
             const nextY = root.clamp(Math.round(startCardPos.y + (mouse.y - startCursor.y)), 0, maxY)
             root.posX = nextX
@@ -627,8 +1360,8 @@ Item {
             root.posRelX = maxX > 0 ? (nextX / maxX) : 0.5
             root.posRelY = maxY > 0 ? (nextY / maxY) : 0
           } else if (mode === "resize") {
-            const screenMaxW = Math.max(240, screenStage.width - card.x)
-            const screenMaxH = Math.max(110, screenStage.height - card.y)
+            const screenMaxW = Math.max(240, dragStage.width - root.cardX)
+            const screenMaxH = Math.max(110, dragStage.height - root.cardY)
             root.panelWidth = root.clamp(Math.round(startCardSize.width + (mouse.x - startCursor.x)), Math.min(root.minPanelWidth, screenMaxW), Math.min(root.maxPanelWidth, screenMaxW))
             root.panelHeight = root.clamp(Math.round(startCardSize.height + (mouse.y - startCursor.y)), Math.min(root.minPanelHeight, screenMaxH), Math.min(root.maxPanelHeight, screenMaxH))
           }
@@ -641,677 +1374,6 @@ Item {
         onCanceled: {
           if (mode !== "") root.scheduleSaveSettings()
           mode = ""
-        }
-      }
-
-      Rectangle {
-        id: card
-        z: 1
-
-        readonly property int edgePad: 16
-        readonly property int topPad: 12
-        readonly property int multiScreenExtraHeight: Quickshell.screens.length > 1 ? 28 : 0
-        readonly property int settingsExtraHeight: (!root.editing && root.settingsOpen) ? (68 + multiScreenExtraHeight) : 0
-
-        width: {
-          const availW = Math.max(240, screenStage.width - edgePad * 2)
-          return Math.min(root.panelWidth, availW)
-        }
-        height: {
-          const availH = Math.max(110, screenStage.height - edgePad * 2)
-          const desiredH = (root.editing ? Math.max(260, root.panelHeight) : root.panelHeight) + settingsExtraHeight
-          return Math.min(desiredH, availH)
-        }
-
-        x: {
-          const maxX = Math.max(0, screenStage.width - width)
-          if (root.posAnchor === "top-left" || root.posAnchor === "bottom-left") return Math.min(maxX, edgePad)
-          if (root.posAnchor === "top-right" || root.posAnchor === "bottom-right") return Math.max(0, maxX - edgePad)
-          if (root.posAnchor === "top-center" || root.posAnchor === "center" || root.posAnchor === "bottom-center") return Math.round(maxX / 2)
-          if (stageInput.mode === "drag" && root.posX >= 0) return root.clamp(root.posX, 0, maxX)
-          if (root.posRelX >= 0) return root.clamp(Math.round(root.posRelX * maxX), 0, maxX)
-          return root.posX >= 0 ? root.clamp(root.posX, 0, maxX) : Math.round(maxX / 2)
-        }
-
-        y: {
-          const maxY = Math.max(0, screenStage.height - height)
-          if (root.posAnchor === "top-left" || root.posAnchor === "top-center" || root.posAnchor === "top-right") return Math.min(maxY, topPad)
-          if (root.posAnchor === "bottom-left" || root.posAnchor === "bottom-center" || root.posAnchor === "bottom-right") return Math.max(0, maxY - edgePad)
-          if (root.posAnchor === "center") return Math.round(maxY / 2)
-          if (stageInput.mode === "drag" || root.posRelY < 0) return root.clamp(root.posY, 0, maxY)
-          return root.clamp(Math.round(root.posRelY * maxY), 0, maxY)
-        }
-
-        radius: 16
-        color: Qt.rgba(root.bg.r, root.bg.g, root.bg.b, root.bgOpacity)
-        border.width: 1
-        border.color: Qt.rgba(root.borderCol.r, root.borderCol.g, root.borderCol.b, 0.6)
-        clip: true
-
-        Behavior on x {
-          enabled: root.layoutTransitionsReady && stageInput.mode === ""
-          NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
-        }
-        Behavior on y {
-          enabled: root.layoutTransitionsReady && stageInput.mode === ""
-          NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
-        }
-        Behavior on width {
-          enabled: root.layoutTransitionsReady && stageInput.mode !== "resize"
-          NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
-        }
-        Behavior on height {
-          enabled: root.layoutTransitionsReady && stageInput.mode !== "resize"
-          NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
-        }
-
-        RowLayout {
-          id: controls
-          anchors.top: parent.top
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.margins: 10
-          spacing: 4
-          height: 28
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.editing
-              ? ("⠿ Edit (" + root.wordCount(scriptEditor.text) + "w)")
-              : "⠿ Teleprompter"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.7)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 12
-            font.weight: Font.Medium
-            Layout.alignment: Qt.AlignVCenter
-          }
-
-          Text {
-            visible: !root.editing && card.width >= 570
-            textFormat: Text.PlainText
-            text: {
-              const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
-              const remPx = Math.max(0, maxY - scrollFlick.contentY)
-              return "~" + root.formatDuration(remPx / Math.max(1, root.scrollSpeed))
-            }
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.45)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 11
-            Layout.alignment: Qt.AlignVCenter
-          }
-
-          Item { Layout.fillWidth: true; Layout.preferredHeight: 1 }
-
-          ControlButton {
-            visible: !root.editing
-            buttonWidth: 50
-            label: root.countdownValue > 0 ? (root.countdownValue + "s…") : (root.playing ? "Pause" : "Scroll")
-            active: root.playing || root.countdownValue > 0
-            onClicked: root.togglePlay()
-          }
-
-          ControlButton {
-            visible: !root.editing
-            buttonWidth: 20
-            fontSize: 13
-            label: "-"
-            onClicked: root.setSpeed(root.scrollSpeed - root.speedStep)
-          }
-
-          // Bound directly to root.scrollSpeed so drag, wheel, and +/- stay in sync.
-          Item {
-            id: speedSlider
-            visible: !root.editing
-            Layout.preferredWidth: 68
-            Layout.preferredHeight: 24
-
-            readonly property real ratio: root.clamp((root.scrollSpeed - root.minSpeed) / (root.maxSpeed - root.minSpeed), 0, 1)
-
-            Rectangle {
-              id: track
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.leftMargin: 6
-              anchors.rightMargin: 6
-              height: 4
-              radius: 2
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
-
-              Rectangle {
-                width: speedSlider.ratio * parent.width
-                height: parent.height
-                radius: 2
-                color: root.accentCol
-              }
-            }
-
-            Rectangle {
-              id: handle
-              width: 12
-              height: 12
-              radius: 6
-              anchors.verticalCenter: parent.verticalCenter
-              x: track.x + speedSlider.ratio * track.width - width / 2
-              color: sliderArea.containsMouse || sliderArea.pressed ? root.accentCol : root.fg
-              scale: sliderArea.pressed ? 1.15 : 1.0
-
-              Behavior on scale {
-                NumberAnimation { duration: Commons.Style.duration(100) }
-              }
-            }
-
-            MouseArea {
-              id: sliderArea
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              preventStealing: true
-
-              function updateFromX(mouseX) {
-                const localX = root.clamp(mouseX - track.x, 0, track.width)
-                const frac = track.width > 0 ? (localX / track.width) : 0
-                root.setSpeed(root.minSpeed + frac * (root.maxSpeed - root.minSpeed))
-              }
-
-              onPressed: function(mouse) { updateFromX(mouse.x) }
-              onPositionChanged: function(mouse) {
-                if (pressed) updateFromX(mouse.x)
-              }
-              onWheel: function(wheel) {
-                const delta = wheel.angleDelta.y > 0 ? root.speedStep : -root.speedStep
-                root.setSpeed(root.scrollSpeed + delta)
-                wheel.accepted = true
-              }
-            }
-          }
-
-          ControlButton {
-            visible: !root.editing
-            buttonWidth: 20
-            fontSize: 13
-            label: "+"
-            onClicked: root.setSpeed(root.scrollSpeed + root.speedStep)
-          }
-
-          Text {
-            visible: !root.editing && card.width >= 570
-            textFormat: Text.PlainText
-            text: Math.round(root.scrollSpeed) + "px/s"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.7)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 11
-            Layout.preferredWidth: 38
-            Layout.alignment: Qt.AlignVCenter
-          }
-
-          ControlButton {
-            visible: !root.editing
-            buttonWidth: 32
-            label: "Top"
-            onClicked: root.resetToTop()
-          }
-
-          ControlButton {
-            visible: !root.editing
-            buttonWidth: 26
-            fontSize: 12
-            label: "⚙"
-            active: root.settingsOpen
-            onClicked: root.settingsOpen = !root.settingsOpen
-          }
-
-          ControlButton {
-            visible: root.editing
-            buttonWidth: 42
-            label: "Clear"
-            onClicked: {
-              scriptEditor.text = ""
-              scriptEditor.forceActiveFocus()
-            }
-          }
-
-          ControlButton {
-            visible: root.editing
-            buttonWidth: 48
-            label: "Cancel"
-            onClicked: root.cancelEdit()
-          }
-
-          ControlButton {
-            buttonWidth: 38
-            label: root.editing ? "Save" : "Edit"
-            active: root.editing
-            onClicked: {
-              if (root.editing) root.saveScript(scriptEditor.text)
-              else root.enterEditMode()
-            }
-          }
-
-          ControlButton {
-            buttonWidth: 22
-            label: "✕"
-            onClicked: root.dismiss()
-          }
-        }
-
-        Rectangle {
-          id: progressTrack
-          visible: !root.editing
-          anchors.top: controls.bottom
-          anchors.topMargin: 4
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.leftMargin: 12
-          anchors.rightMargin: 12
-          height: 2
-          radius: 1
-          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
-
-          Rectangle {
-            height: parent.height
-            radius: 1
-            color: root.accentCol
-            width: {
-              const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
-              if (maxY <= 0) return 0
-              return parent.width * root.clamp(scrollFlick.contentY / maxY, 0, 1)
-            }
-          }
-        }
-
-        ColumnLayout {
-          id: settingsDrawer
-          visible: !root.editing && root.settingsOpen
-          anchors.top: progressTrack.bottom
-          anchors.topMargin: 6
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.leftMargin: 12
-          anchors.rightMargin: 12
-          spacing: 4
-
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: 4
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Size"
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-              Layout.preferredWidth: 26
-            }
-
-            Repeater {
-              model: root.sizePresets
-              delegate: ControlButton {
-                id: sizeBtn
-                required property var modelData
-                buttonWidth: 24
-                label: sizeBtn.modelData.id
-                active: root.panelWidth === sizeBtn.modelData.w && root.panelHeight === sizeBtn.modelData.h
-                onClicked: root.applySizePreset(sizeBtn.modelData.id)
-              }
-            }
-
-            Item { Layout.preferredWidth: 6 }
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Place"
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-              Layout.preferredWidth: 28
-            }
-
-            Repeater {
-              model: root.placementPresets
-              delegate: ControlButton {
-                id: placeBtn
-                required property var modelData
-                buttonWidth: 24
-                label: placeBtn.modelData.label
-                active: root.posAnchor === placeBtn.modelData.id
-                onClicked: root.applyPlacement(placeBtn.modelData.id)
-              }
-            }
-
-            Item { Layout.fillWidth: true }
-          }
-
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: 4
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Text"
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-              Layout.preferredWidth: 26
-            }
-
-            ControlButton { buttonWidth: 26; label: "A-"; onClicked: root.setFontSize(root.fontSize - 2) }
-            Text {
-              textFormat: Text.PlainText
-              text: root.fontSize + "px"
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.75)
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-              horizontalAlignment: Text.AlignHCenter
-              Layout.preferredWidth: 28
-            }
-            ControlButton { buttonWidth: 26; label: "A+"; onClicked: root.setFontSize(root.fontSize + 2) }
-
-            Item { Layout.preferredWidth: 6 }
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Bg"
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-            }
-            ControlButton { buttonWidth: 36; label: Math.round(root.bgOpacity * 100) + "%"; onClicked: root.cycleOpacity() }
-
-            Item { Layout.preferredWidth: 6 }
-
-            ControlButton {
-              buttonWidth: 34
-              label: "3s"
-              active: root.countdownEnabled
-              onClicked: {
-                root.countdownEnabled = !root.countdownEnabled
-                root.scheduleSaveSettings()
-              }
-            }
-
-            ControlButton {
-              buttonWidth: 44
-              label: "Mirror"
-              active: root.mirrored
-              onClicked: {
-                root.mirrored = !root.mirrored
-                root.scheduleSaveSettings()
-              }
-            }
-
-            ControlButton {
-              buttonWidth: 44
-              label: "Guide"
-              active: root.showGuide
-              onClicked: {
-                root.showGuide = !root.showGuide
-                root.scheduleSaveSettings()
-              }
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Text {
-              textFormat: Text.PlainText
-              text: "v" + root.pluginVersion
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.4)
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-            }
-          }
-
-          RowLayout {
-            visible: Quickshell.screens.length > 1
-            Layout.fillWidth: true
-            spacing: 4
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Disp"
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-              Layout.preferredWidth: 26
-            }
-
-            ControlButton {
-              buttonWidth: 36
-              label: "Auto"
-              active: root.pinnedMonitor === ""
-              onClicked: root.selectMonitor("auto")
-            }
-
-            Repeater {
-              model: Quickshell.screens
-              delegate: ControlButton {
-                id: screenBtn
-                required property var modelData
-                readonly property string screenName: String(screenBtn.modelData.name || "")
-                buttonWidth: Math.max(42, screenName.length * 7 + 14)
-                label: screenName
-                active: root.pinnedMonitor === screenName || (root.pinnedMonitor === "" && root.activeScreenName === screenName)
-                onClicked: root.selectMonitor(screenName)
-              }
-            }
-
-            Item { Layout.fillWidth: true }
-          }
-        }
-
-        Rectangle {
-          id: readingGuide
-          visible: !root.editing && root.showGuide
-          anchors.top: root.settingsOpen ? settingsDrawer.bottom : progressTrack.bottom
-          anchors.topMargin: 18
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.leftMargin: 10
-          anchors.rightMargin: 14
-          height: Math.round(root.fontSize * 1.35) + 8
-          radius: 8
-          color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, root.playing ? 0.10 : 0.05)
-
-          Rectangle {
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            width: 3
-            height: parent.height - 8
-            radius: 1.5
-            color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, root.playing ? 0.9 : 0.45)
-          }
-        }
-
-        Flickable {
-          id: scrollFlick
-          visible: !root.editing
-          anchors.top: root.settingsOpen ? settingsDrawer.bottom : progressTrack.bottom
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.bottom: parent.bottom
-          anchors.margins: 12
-          anchors.leftMargin: 22
-          anchors.rightMargin: 18
-          anchors.bottomMargin: 16
-          anchors.topMargin: 6
-          clip: true
-          boundsBehavior: Flickable.StopAtBounds
-          contentWidth: width
-          contentHeight: promptText.height + height * 0.65
-
-          onContentYChanged: {
-            if (!scrollTimer.applyingTick) {
-              scrollTimer.scrollPos = contentY
-            }
-          }
-
-          TapHandler {
-            onTapped: root.togglePlay()
-          }
-
-          WheelHandler {
-            acceptedModifiers: Qt.ControlModifier
-            onWheel: function(event) {
-              root.setFontSize(root.fontSize + (event.angleDelta.y > 0 ? 2 : -2))
-              event.accepted = true
-            }
-          }
-
-          WheelHandler {
-            acceptedModifiers: Qt.AltModifier
-            onWheel: function(event) {
-              root.setBgOpacity(root.bgOpacity + (event.angleDelta.y > 0 ? 0.05 : -0.05))
-              event.accepted = true
-            }
-          }
-
-          Text {
-            id: promptText
-            y: 14
-            width: scrollFlick.width
-            textFormat: Text.PlainText
-            wrapMode: Text.WordWrap
-            text: root.scriptText
-            color: root.fg
-            font.family: Commons.Style.font.family
-            font.pixelSize: root.fontSize
-            font.weight: Font.Medium
-            lineHeight: 1.35
-            transform: Scale {
-              xScale: root.mirrored ? -1 : 1
-              origin.x: promptText.width / 2
-            }
-          }
-        }
-
-        Rectangle {
-          id: countdownOverlay
-          visible: !root.editing && root.countdownValue > 0
-          anchors.centerIn: scrollFlick
-          width: 64
-          height: 64
-          radius: 32
-          color: Qt.rgba(root.bg.r, root.bg.g, root.bg.b, 0.92)
-          border.width: 2
-          border.color: root.accentCol
-
-          Text {
-            anchors.centerIn: parent
-            textFormat: Text.PlainText
-            text: String(root.countdownValue)
-            color: root.accentCol
-            font.family: Commons.Style.font.family
-            font.pixelSize: 28
-            font.bold: true
-          }
-        }
-
-        ScrollView {
-          visible: root.editing
-          anchors.top: controls.bottom
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.bottom: parent.bottom
-          anchors.margins: 12
-          anchors.bottomMargin: 16
-          anchors.topMargin: 6
-          clip: true
-
-          TextArea {
-            id: scriptEditor
-            color: root.fg
-            font.family: Commons.Style.font.family
-            font.pixelSize: 14
-            wrapMode: TextEdit.Wrap
-            padding: 10
-            selectByMouse: true
-            background: Rectangle {
-              color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
-              border.width: 1
-              border.color: Qt.rgba(root.borderCol.r, root.borderCol.g, root.borderCol.b, 0.35)
-              radius: 8
-            }
-            Keys.onEscapePressed: root.cancelEdit()
-            Keys.onPressed: function(event) {
-              if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_S || event.key === Qt.Key_Return)) {
-                root.saveScript(scriptEditor.text)
-                event.accepted = true
-              }
-            }
-          }
-        }
-
-        // Visual grip only; pointer handling lives in stageInput.
-        Item {
-          id: resizeHandle
-          anchors.right: parent.right
-          anchors.bottom: parent.bottom
-          width: 18
-          height: 18
-          opacity: (stageInput.mode === "resize" || stageInput.inResizeZone(stageInput.mouseX, stageInput.mouseY)) ? 0.9 : 0.35
-
-          Rectangle {
-            width: 9
-            height: 1.5
-            radius: 0.75
-            color: root.fg
-            rotation: -45
-            anchors.centerIn: parent
-            anchors.horizontalCenterOffset: 2
-            anchors.verticalCenterOffset: 2
-          }
-
-          Rectangle {
-            width: 5
-            height: 1.5
-            radius: 0.75
-            color: root.fg
-            rotation: -45
-            anchors.centerIn: parent
-            anchors.horizontalCenterOffset: 4
-            anchors.verticalCenterOffset: 4
-          }
-        }
-
-        Timer {
-          id: scrollTimer
-          interval: 16
-          repeat: true
-          running: root.opened && root.playing && !root.editing
-
-          property real scrollPos: 0
-          property double lastTickMs: 0
-          property bool applyingTick: false
-
-          function resetScroll() {
-            scrollPos = 0
-            applyingTick = true
-            scrollFlick.contentY = 0
-            applyingTick = false
-          }
-
-          onRunningChanged: {
-            if (running) {
-              scrollPos = scrollFlick.contentY
-              lastTickMs = Date.now()
-            }
-          }
-
-          onTriggered: {
-            const now = Date.now()
-            const dtSec = root.clamp((now - lastTickMs) / 1000.0, 0.001, 0.1)
-            lastTickMs = now
-
-            const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
-            if (scrollPos < maxY) {
-              scrollPos = Math.min(maxY, scrollPos + root.scrollSpeed * dtSec)
-              applyingTick = true
-              scrollFlick.contentY = scrollPos
-              applyingTick = false
-            } else {
-              root.playing = false
-            }
-          }
         }
       }
     }
