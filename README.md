@@ -38,8 +38,9 @@ A floating, screen share hidden teleprompter overlay plugin for the Omarchy shel
   * Settings file: `~/.local/state/omarchy/teleprompter-settings.json` (auto saved with a `300 ms` debounce).
 
 ### Screen Share Privacy
-* The overlay uses `WlrLayershell.namespace: "omarchy-teleprompter"` on the `Overlay` layer with `WlrKeyboardFocus.None` during reading (and `OnDemand` only while editing).
-* With a matching Hyprland layer rule in `~/.config/hypr/hyprland.lua` (`no_screen_share = true` for `^omarchy-teleprompter$`), the teleprompter is omitted from screen shares and screen recordings while leaving everything underneath visible.
+* The overlay uses `WlrLayershell.namespace: "omarchy-teleprompter"` on the `Overlay` layer when `Private` mode is enabled (default), and `"omarchy-teleprompter-visible"` when `Private` mode is disabled in the settings drawer.
+* With a matching Hyprland layer rule in `~/.config/hypr/hyprland.lua` (`no_screen_share = true` for `^omarchy-teleprompter$`), Hyprland redacts only the teleprompter box during full screen capture while keeping `Private` enabled, and shows the overlay normally when `Private` is toggled off.
+* To record without a redacted box on a single display, use window capture (`OMARCHY_SCREENRECORD_USE_PORTAL=true` or OBS window capture) or a capture region outside the teleprompter. On dual monitor setups, place the teleprompter on the unrecorded monitor using `Disp`.
 
 ## Dependencies
 
@@ -105,6 +106,8 @@ omarchy-shell io.github.mebaww.teleprompter setPlacement top-center
 omarchy-shell io.github.mebaww.teleprompter setSizePreset M
 omarchy-shell io.github.mebaww.teleprompter setMonitor DP-1
 omarchy-shell io.github.mebaww.teleprompter nextMonitor
+omarchy-shell io.github.mebaww.teleprompter togglePrivate
+omarchy-shell io.github.mebaww.teleprompter setPrivate true
 omarchy-shell io.github.mebaww.teleprompter version
 ```
 

@@ -42,6 +42,8 @@ Item {
   property bool mirrored: false
   property bool countdownEnabled: false
   property bool showGuide: true
+  property bool hideInCapture: true
+  property string mappedNamespace: "omarchy-teleprompter"
   property int countdownValue: 0
 
   property int panelWidth: 660
@@ -224,6 +226,8 @@ Item {
           if (typeof data.mirrored === "boolean") root.mirrored = data.mirrored
           if (typeof data.countdownEnabled === "boolean") root.countdownEnabled = data.countdownEnabled
           if (typeof data.showGuide === "boolean") root.showGuide = data.showGuide
+          if (typeof data.hideInCapture === "boolean") root.hideInCapture = data.hideInCapture
+          root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
         } catch (e) {}
       }
       root.settingsLoaded = true
@@ -255,7 +259,8 @@ Item {
         monitorLayouts: root.monitorLayouts,
         mirrored: root.mirrored,
         countdownEnabled: root.countdownEnabled,
-        showGuide: root.showGuide
+        showGuide: root.showGuide,
+        hideInCapture: root.hideInCapture
       }
       settingsFile.setText(JSON.stringify(payload, null, 2))
     }
@@ -274,6 +279,8 @@ Item {
     function setSizePreset(preset: string): void { root.applySizePreset(preset) }
     function setMonitor(monitorName: string): void { root.selectMonitor(monitorName) }
     function nextMonitor(): void { root.cycleMonitor() }
+    function setPrivate(enabled: string): void { root.setHideInCapture(enabled === "true") }
+    function togglePrivate(): void { root.setHideInCapture(!root.hideInCapture) }
     function version(): string { return root.pluginVersion }
   }
 
@@ -447,6 +454,29 @@ Item {
     else setBgOpacity(0.92)
   }
 
+  function setHideInCapture(hide) {
+    const next = Boolean(hide)
+    if (root.hideInCapture === next) return
+    const nextNs = next ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
+    if (root.opened) {
+      root.remapping = true
+      root.layoutTransitionsReady = false
+      root.hideInCapture = next
+      root.mappedNamespace = nextNs
+      scheduleSaveSettings()
+      Qt.callLater(function() {
+        root.remapping = false
+        Qt.callLater(function() {
+          if (root.opened) root.layoutTransitionsReady = true
+        })
+      })
+    } else {
+      root.hideInCapture = next
+      root.mappedNamespace = nextNs
+      scheduleSaveSettings()
+    }
+  }
+
   function applySizePreset(preset) {
     for (let i = 0; i < root.sizePresets.length; i++) {
       const entry = root.sizePresets[i]
@@ -529,6 +559,7 @@ Item {
       ? root.pinnedMonitor
       : focusedScreenName()
     restoreMonitorLayout(root.activeScreenName)
+    root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
     root.opened = true
     root.editing = false
     scriptFile.reload()
@@ -606,7 +637,7 @@ Item {
       }
     }
 
-    WlrLayershell.namespace: "omarchy-teleprompter"
+    WlrLayershell.namespace: root.mappedNamespace
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: root.editing ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
     exclusionMode: ExclusionMode.Ignore
@@ -972,13 +1003,20 @@ Item {
           }
 
           ControlButton {
-            buttonWidth: 44
+            buttonWidth: 40
             label: "Guide"
             active: root.showGuide
             onClicked: {
               root.showGuide = !root.showGuide
               root.scheduleSaveSettings()
             }
+          }
+
+          ControlButton {
+            buttonWidth: 46
+            label: "Private"
+            active: root.hideInCapture
+            onClicked: root.setHideInCapture(!root.hideInCapture)
           }
 
           Item { Layout.fillWidth: true }
