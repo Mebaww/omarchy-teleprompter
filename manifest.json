@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.mebaww.teleprompter",
   "name": "Teleprompter",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "mebaww",
   "license": "MIT",
-  "description": "Screen share hidden floating teleprompter overlay",
+  "description": "Floating teleprompter overlay with optional screen-share hiding",
   "kinds": [
     "overlay"
   ],

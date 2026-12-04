@@ -1,6 +1,6 @@
 # Omarchy Teleprompter
 
-A floating, screen share hidden teleprompter overlay plugin for the Omarchy shell (`quickshell` and Hyprland).
+A floating teleprompter overlay plugin for the Omarchy shell (`quickshell` and Hyprland), with optional screen-share hiding.
 
 ## Features
 
@@ -38,9 +38,10 @@ A floating, screen share hidden teleprompter overlay plugin for the Omarchy shel
   * Settings file: `~/.local/state/omarchy/teleprompter-settings.json` (auto saved with a `300 ms` debounce).
 
 ### Screen Share Privacy
-* The overlay uses `WlrLayershell.namespace: "omarchy-teleprompter"` on the `Overlay` layer when `Private` mode is enabled (default), and `"omarchy-teleprompter-visible"` when `Private` mode is disabled in the settings drawer.
-* With a matching Hyprland layer rule in `~/.config/hypr/hyprland.lua` (`no_screen_share = true` for `^omarchy-teleprompter$`), Hyprland redacts only the teleprompter box during full screen capture while keeping `Private` enabled, and shows the overlay normally when `Private` is toggled off.
-* To record without a redacted box on a single display, use window capture (`OMARCHY_SCREENRECORD_USE_PORTAL=true` or OBS window capture) or a capture region outside the teleprompter. On dual monitor setups, place the teleprompter on the unrecorded monitor using `Disp`.
+* **`Private` is off by default**, so the overlay is captured normally. Turn it on in the settings drawer when you want Hyprland to black it out during screenshots or screen sharing.
+* When `Private` is on, the overlay uses `WlrLayershell.namespace: "omarchy-teleprompter"` on the `Overlay` layer; when off it uses `"omarchy-teleprompter-visible"`.
+* With a matching Hyprland layer rule in `~/.config/hypr/hyprland.lua` (`no_screen_share = true` for `^omarchy-teleprompter$`), Hyprland redacts only the teleprompter card during full screen capture while `Private` is enabled, and shows the overlay normally when `Private` is off.
+* Stock Hyprland cannot omit the overlay entirely: `no_screen_share` always paints an opaque black rectangle over the layer bounds. To keep the overlay visible to you without a black box in the capture, use window capture (`OMARCHY_SCREENRECORD_USE_PORTAL=true` or OBS window capture), a capture region outside the teleprompter, or a second monitor via `Disp`.
 
 ## Dependencies
 
@@ -65,7 +66,7 @@ omarchy plugin enable io.github.mebaww.teleprompter
 omarchy-restart-shell
 ```
 
-Optional Hyprland layer rule in `~/.config/hypr/hyprland.lua` to hide the overlay from screen sharing and recordings:
+Optional Hyprland layer rule in `~/.config/hypr/hyprland.lua` to hide the overlay from screen sharing and recordings when `Private` is enabled:
 
 ```lua
 hl.layer_rule({

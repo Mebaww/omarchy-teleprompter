@@ -14,7 +14,9 @@ Item {
 
   property var shell: null
   property var manifest: null
-  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.0"
+  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.1"
+  // Bumped when a setting's default changes so older state files can migrate.
+  readonly property int settingsSchemaVersion: 2
 
   property bool opened: false
   property bool playing: false
@@ -42,8 +44,10 @@ Item {
   property bool mirrored: false
   property bool countdownEnabled: false
   property bool showGuide: true
-  property bool hideInCapture: true
-  property string mappedNamespace: "omarchy-teleprompter"
+  // Off by default: the overlay is normally visible in captures. Enable the
+  // settings toggle to have Hyprland black it out via the no_screen_share rule.
+  property bool hideInCapture: false
+  property string mappedNamespace: "omarchy-teleprompter-visible"
   property int countdownValue: 0
 
   property int panelWidth: 660
@@ -226,13 +230,16 @@ Item {
           if (typeof data.mirrored === "boolean") root.mirrored = data.mirrored
           if (typeof data.countdownEnabled === "boolean") root.countdownEnabled = data.countdownEnabled
           if (typeof data.showGuide === "boolean") root.showGuide = data.showGuide
-          if (typeof data.hideInCapture === "boolean") root.hideInCapture = data.hideInCapture
+          const legacySettings = typeof data.settingsVersion !== "number" || data.settingsVersion < root.settingsSchemaVersion
+          if (legacySettings) root.hideInCapture = false
+          else if (typeof data.hideInCapture === "boolean") root.hideInCapture = data.hideInCapture
           root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
         } catch (e) {}
       }
       root.settingsLoaded = true
     }
     onLoadFailed: {
+      root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
       root.settingsLoaded = true
     }
   }
@@ -245,6 +252,7 @@ Item {
       if (!root.settingsLoaded) return
       root.snapshotCurrentMonitorLayout()
       const payload = {
+        settingsVersion: root.settingsSchemaVersion,
         scrollSpeed: root.scrollSpeed,
         fontSize: root.fontSize,
         bgOpacity: Math.round(root.bgOpacity * 100) / 100,
