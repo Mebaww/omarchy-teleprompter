@@ -14,7 +14,7 @@ Item {
 
   property var shell: null
   property var manifest: null
-  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.2"
+  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.3"
   // Bumped when a setting's default changes so older state files can migrate.
   readonly property int settingsSchemaVersion: 2
 
@@ -44,10 +44,12 @@ Item {
   property bool mirrored: false
   property bool countdownEnabled: false
   property bool showGuide: true
-  // Off by default: the overlay is normally visible in captures. Enable the
-  // settings toggle to have Hyprland black it out via the no_screen_share rule.
-  property bool hideInCapture: false
-  property string mappedNamespace: "omarchy-teleprompter-visible"
+  // Fail closed until settings resolve: the overlay must never appear in the
+  // capture-visible namespace before a saved Private preference is known.
+  // The documented default (Private off) is applied once we know the settings
+  // file is genuinely absent.
+  property bool hideInCapture: true
+  property string mappedNamespace: "omarchy-teleprompter"
   property int countdownValue: 0
 
   property int panelWidth: 660
@@ -70,7 +72,7 @@ Item {
 
   readonly property var activeScreen: resolveScreen(root.pinnedMonitor !== "" ? root.pinnedMonitor : root.sessionMonitorName)
   readonly property string activeScreenName: activeScreen ? String(activeScreen.name || "") : ""
-  readonly property bool panelVisible: root.opened && !root.remapping && root.activeScreen !== null
+  readonly property bool panelVisible: root.opened && root.settingsLoaded && !root.remapping && root.activeScreen !== null
 
   readonly property int edgePad: 16
   readonly property int topPad: 12
@@ -147,6 +149,8 @@ Item {
   readonly property int maxScriptBytes: 131072
   readonly property int maxSettingsBytes: 65536
   property bool scriptReadPending: false
+  property bool scriptTruncated: false
+  property bool overwriteScriptConfirmed: false
   property string scriptText: "I was doing research\nwith like ten tabs open the other day.\n\nI wanted to close everything,\nbut I couldn't\nbecause I needed all of them again later.\n\nSo I added session saving to Recall —\nmy smart bookmark tool\nthat syncs across every device.\n\nOne click saves the whole browser session.\n\nI can close everything,\nkeep my browser clean,\nand jump right back in where I left off.\n\nAnd the best part?\nI can pull up that exact same session\non any of my devices."
 
   readonly property color bg: Commons.Color.menu.background
@@ -218,13 +222,15 @@ Item {
     onExited: function(exitCode) {
       if (exitCode === 0) {
         const content = String(scriptReaderOut.text || "")
+        const bytes = scriptReaderOut.data ? scriptReaderOut.data.byteLength : 0
+        root.scriptTruncated = bytes > root.maxScriptBytes
+        root.overwriteScriptConfirmed = false
         if (content.length > 0) {
           root.scriptText = content.length > root.maxScriptBytes
             ? content.slice(0, root.maxScriptBytes)
             : content
         }
-        const bytes = scriptReaderOut.data ? scriptReaderOut.data.byteLength : 0
-        if (bytes > root.maxScriptBytes) {
+        if (root.scriptTruncated) {
           console.warn("Teleprompter: script file exceeded " + root.maxScriptBytes + " bytes and was truncated")
         }
       }
@@ -235,11 +241,47 @@ Item {
     }
   }
 
-  // Writer only; reading goes through the bounded process below.
+  // Writer only; reading goes through the bounded processes below.
   FileView {
     id: settingsFile
     path: root.settingsPath
     preload: false
+  }
+
+  // Distinguish a genuinely missing settings file (first run) from a file that
+  // exists but cannot be read, or a path we cannot even check. Anything we
+  // cannot prove is absent keeps Private enabled.
+  Process {
+    id: settingsProbe
+    command: [
+      "/bin/sh", "-c",
+      "if [ -e \"$1\" ]; then echo exists; else " +
+      "p=$1; while [ ! -e \"$p\" ]; do n=${p%/*}; [ \"$n\" = \"$p\" ] && break; p=$n; done; " +
+      "if [ -e \"$p\" ] && [ -x \"$p\" ]; then echo missing; else echo unknown; fi; fi",
+      "sh", root.settingsPath
+    ]
+    stdout: StdioCollector { id: settingsProbeOut; waitForEnd: true }
+
+    onExited: function(exitCode) {
+      if (root.settingsLoaded) return
+      const result = String(settingsProbeOut.text || "").trim()
+      if (result === "exists") {
+        settingsReader.running = true
+      } else if (result === "missing") {
+        // No saved settings: apply the documented default (Private off).
+        root.hideInCapture = false
+        root.finishSettingsLoad(true)
+      } else {
+        console.warn("Teleprompter: settings file could not be checked; keeping Private enabled")
+        root.finishSettingsLoad(false)
+      }
+    }
+
+    onRunningChanged: {
+      if (!running && !root.settingsLoaded && !settingsReader.running) {
+        root.finishSettingsLoad(false)
+      }
+    }
   }
 
   Process {
@@ -248,7 +290,9 @@ Item {
     stdout: StdioCollector { id: settingsReaderOut; waitForEnd: true }
 
     onExited: function(exitCode) {
+      if (root.settingsLoaded) return
       const bytes = settingsReaderOut.data ? settingsReaderOut.data.byteLength : 0
+      let parsed = false
       // Only parse a complete, size-limited file; never a truncated one.
       if (exitCode === 0 && bytes > 0 && bytes <= root.maxSettingsBytes) {
         const raw = String(settingsReaderOut.text || "")
@@ -271,26 +315,45 @@ Item {
             if (typeof data.countdownEnabled === "boolean") root.countdownEnabled = data.countdownEnabled
             if (typeof data.showGuide === "boolean") root.showGuide = data.showGuide
             // Honor an explicitly saved Private preference even when the file
-            // predates the current schema. Only default it for files that never
-            // stored the setting at all.
+            // predates the current schema. Files that never stored the setting
+            // fall back to the documented default (Private off).
             const hasSavedPrivate = typeof data.hideInCapture === "boolean"
-            const legacySettings = typeof data.settingsVersion !== "number" || data.settingsVersion < root.settingsSchemaVersion
             if (hasSavedPrivate) root.hideInCapture = data.hideInCapture
-            else if (legacySettings) root.hideInCapture = false
+            else root.hideInCapture = false
+            parsed = true
           } catch (e) {}
         }
       } else if (bytes > root.maxSettingsBytes) {
         console.warn("Teleprompter: settings file exceeded " + root.maxSettingsBytes + " bytes and was ignored")
       }
-      root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
-      root.settingsLoaded = true
+      if (parsed) {
+        root.finishSettingsLoad(true)
+      } else {
+        console.warn("Teleprompter: settings could not be read safely; keeping Private enabled")
+        root.finishSettingsLoad(false)
+      }
     }
 
     // Fallback for a process that fails to start (never emits exited).
     onRunningChanged: {
       if (!running && !root.settingsLoaded) {
-        root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
-        root.settingsLoaded = true
+        root.finishSettingsLoad(false)
+      }
+    }
+  }
+
+  // Never let a hung read leave the overlay stuck closed or fail open.
+  Timer {
+    id: settingsLoadTimeout
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      if (!root.settingsLoaded) {
+        console.warn("Teleprompter: settings read timed out; keeping Private enabled")
+        root.finishSettingsLoad(false)
+        // Do not leave a hung reader alive behind a fail-closed panel.
+        if (settingsProbe.running) settingsProbe.running = false
+        if (settingsReader.running) settingsReader.running = false
       }
     }
   }
@@ -391,8 +454,18 @@ Item {
   }
 
   function loadSettings() {
-    if (settingsReader.running) return
-    settingsReader.running = true
+    if (root.settingsLoaded) return
+    if (settingsProbe.running || settingsReader.running) return
+    settingsLoadTimeout.restart()
+    settingsProbe.running = true
+  }
+
+  function finishSettingsLoad(success) {
+    if (root.settingsLoaded) return
+    if (!success) root.hideInCapture = true
+    root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
+    root.settingsLoaded = true
+    settingsLoadTimeout.stop()
   }
 
   function screenByName(name) {
@@ -681,22 +754,32 @@ Item {
   function enterEditMode() {
     stopPlayback()
     root.settingsOpen = false
+    root.overwriteScriptConfirmed = false
     scriptEditor.text = root.scriptText
     root.editing = true
     Qt.callLater(function() { scriptEditor.forceActiveFocus() })
   }
 
   function cancelEdit() {
+    root.overwriteScriptConfirmed = false
     root.editing = false
   }
 
   function saveScript(newText) {
+    // Never silently replace an oversized original with the truncated prefix
+    // that was loaded into the editor. The first Save arms confirmation.
+    if (root.scriptTruncated && !root.overwriteScriptConfirmed) {
+      root.overwriteScriptConfirmed = true
+      return
+    }
     const text = String(newText || "")
     const bounded = text.length > root.maxScriptBytes ? text.slice(0, root.maxScriptBytes) : text
     if (bounded.trim().length > 0) {
       root.scriptText = bounded
       scriptFile.setText(bounded)
     }
+    root.scriptTruncated = false
+    root.overwriteScriptConfirmed = false
     root.editing = false
     scrollTimer.resetScroll()
   }
@@ -932,8 +1015,12 @@ Item {
         }
 
         ControlButton {
-          buttonWidth: 38
-          label: root.editing ? "Save" : "Edit"
+          buttonWidth: root.editing && root.scriptTruncated ? 52 : 38
+          label: root.editing
+            ? (root.scriptTruncated
+                ? (root.overwriteScriptConfirmed ? "Confirm" : "Save…")
+                : "Save")
+            : "Edit"
           active: root.editing
           onClicked: {
             if (root.editing) root.saveScript(scriptEditor.text)
@@ -1266,9 +1353,40 @@ Item {
         }
       }
 
+      Rectangle {
+        id: editorWarning
+        visible: root.editing && root.scriptTruncated
+        anchors.top: controls.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.topMargin: 6
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        height: visible ? 40 : 0
+        radius: 6
+        color: Qt.rgba(0.95, 0.65, 0.2, 0.18)
+        border.width: 1
+        border.color: Qt.rgba(0.95, 0.65, 0.2, 0.45)
+
+        Text {
+          anchors.fill: parent
+          anchors.margins: 7
+          verticalAlignment: Text.AlignVCenter
+          wrapMode: Text.WordWrap
+          textFormat: Text.PlainText
+          text: root.overwriteScriptConfirmed
+            ? "Press Save again to overwrite the original file and discard its unseen remainder."
+            : "This file is larger than " + Math.round(root.maxScriptBytes / 1024)
+              + " KiB. Only the first part is shown; saving replaces the original."
+          color: root.fg
+          font.family: Commons.Style.font.family
+          font.pixelSize: 10
+        }
+      }
+
       ScrollView {
         visible: root.editing
-        anchors.top: controls.bottom
+        anchors.top: editorWarning.visible ? editorWarning.bottom : controls.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -1302,8 +1420,11 @@ Item {
           Keys.onEscapePressed: root.cancelEdit()
           Keys.onPressed: function(event) {
             if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_S || event.key === Qt.Key_Return)) {
-              root.saveScript(scriptEditor.text)
               event.accepted = true
+              // Key repeat must not double-fire Save and bypass the oversized
+              // script confirmation.
+              if (event.isAutoRepeat) return
+              root.saveScript(scriptEditor.text)
             }
           }
         }

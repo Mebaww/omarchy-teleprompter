@@ -33,12 +33,14 @@ A floating teleprompter overlay plugin for the Omarchy shell (`quickshell` and H
 * **Reading guide**: Subtle highlight band and accent bar marking the active reading line (`Guide` toggle).
 * **Mirror mode**: Horizontal text flip for physical beam splitter teleprompters (`Mirror` toggle).
 * **Inline script editor**: Switch to edit mode with live word count, `Clear`, `Cancel` (`Esc`), and `Save` (`Ctrl+S` or `Ctrl+Enter`).
+* **Large files stay safe**: Only the first `128 KiB` of a script is read and displayed. If the original file is larger, a warning appears in the editor and `Save` requires a second confirmation before replacing the file, so unseen text is never discarded silently. Scripts entered in the editor are capped at the same limit.
 * **Persistent state**:
   * Script file: `~/.local/state/omarchy/teleprompter.txt` (watched for external edits).
-  * Settings file: `~/.local/state/omarchy/teleprompter-settings.json` (auto saved with a `300 ms` debounce).
+  * Settings file: `~/.local/state/omarchy/teleprompter-settings.json` (auto saved with a `300 ms` debounce). Settings larger than `64 KiB` or unreadable are ignored.
 
 ### Screen Share Privacy
 * **`Private` is off by default**, so the overlay is captured normally. Turn it on in the settings drawer when you want Hyprland to black it out during screenshots or screen sharing.
+* **Private fails closed**: The overlay stays hidden until settings finish loading, and an unreadable, oversized, or corrupt settings file keeps `Private` enabled rather than exposing the script.
 * When `Private` is on, the overlay uses `WlrLayershell.namespace: "omarchy-teleprompter"` on the `Overlay` layer; when off it uses `"omarchy-teleprompter-visible"`.
 * With a matching Hyprland layer rule in `~/.config/hypr/hyprland.lua` (`no_screen_share = true` for `^omarchy-teleprompter$`), Hyprland redacts only the teleprompter card during full screen capture while `Private` is enabled, and shows the overlay normally when `Private` is off.
 * Stock Hyprland cannot omit the overlay entirely: `no_screen_share` always paints an opaque black rectangle over the layer bounds. To keep the overlay visible to you without a black box in the capture, use window capture (`OMARCHY_SCREENRECORD_USE_PORTAL=true` or OBS window capture), a capture region outside the teleprompter, or a second monitor via `Disp`.
