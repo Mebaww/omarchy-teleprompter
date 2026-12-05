@@ -14,7 +14,7 @@ Item {
 
   property var shell: null
   property var manifest: null
-  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.3"
+  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.4"
   // Bumped when a setting's default changes so older state files can migrate.
   readonly property int settingsSchemaVersion: 2
 
@@ -777,8 +777,9 @@ Item {
     if (bounded.trim().length > 0) {
       root.scriptText = bounded
       scriptFile.setText(bounded)
+      // Only clear the boundary state when the file was actually replaced.
+      root.scriptTruncated = false
     }
-    root.scriptTruncated = false
     root.overwriteScriptConfirmed = false
     root.editing = false
     scrollTimer.resetScroll()
@@ -1410,6 +1411,9 @@ Item {
               text = capped
               cursorPosition = pos
             }
+            // Any edit re-arms the oversized-script confirmation so it always
+            // reflects the exact text the user is about to write.
+            if (root.overwriteScriptConfirmed) root.overwriteScriptConfirmed = false
           }
           background: Rectangle {
             color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
