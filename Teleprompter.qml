@@ -140,6 +140,9 @@ Item {
   property bool scriptFileSeen: false
   property int scriptRevision: 0
   property int editorScriptRevision: -1
+  property string scriptDiskToken: ""
+  property string pendingDiskToken: ""
+  property string editorDiskToken: ""
   property bool enterEditWhenLoaded: false
   property bool scriptTruncated: false
   property bool overwriteScriptConfirmed: false
@@ -147,6 +150,8 @@ Item {
   // so a failed save can never look successful or discard the editor text.
   property bool scriptWritePending: false
   property string pendingScriptText: ""
+  property bool pendingScriptForce: false
+  property string pendingScriptExpectedToken: ""
   property string scriptSaveError: ""
   readonly property bool scriptReadBusy: root.scriptReadActive || root.scriptReadPending
   readonly property bool scriptSaveBlocked: root.editing && root.scriptReadBusy
@@ -177,13 +182,21 @@ Item {
     id: scriptWriter
     command: [
       "/bin/sh", "-c",
+      "umask 077; " +
+      "IFS= read -r mode || exit 3; " +
+      "[ \"$mode\" = N ] || [ \"$mode\" = F ] || exit 3; " +
+      "IFS= read -r expected || exit 3; " +
       "dest=$(readlink -f -- \"$1\" 2>/dev/null) || dest=$1; " +
       "[ \"$dest\" != \"/\" ] && dest=${dest%/}; " +
-      "tmp=\"$dest.tmp\"; trap 'rm -f -- \"$tmp\"' EXIT HUP INT TERM; " +
-      "IFS= read -r flag || exit 3; " +
-      "[ \"$flag\" = T ] || exit 3; " +
       "mkdir -p -- \"$(dirname -- \"$dest\")\" || exit 1; " +
+      "tmp=$(mktemp -- \"${dest}.tmp.XXXXXX\") || exit 1; " +
+      "trap 'rm -f -- \"$tmp\"' EXIT HUP INT TERM; " +
       "cat > \"$tmp\" || exit 1; " +
+      "if [ \"$mode\" = N ]; then " +
+      "  if [ -e \"$dest\" ]; then actual=$(stat -L -c '%d:%i:%s:%y' -- \"$dest\" 2>/dev/null) || exit 4; " +
+      "  else actual=missing; fi; " +
+      "  [ \"$actual\" = \"$expected\" ] || exit 4; " +
+      "fi; " +
       "if [ -e \"$dest\" ]; then chmod --reference=\"$dest\" \"$tmp\" 2>/dev/null || true; fi; " +
       "mv -f -- \"$tmp\" \"$dest\"",
       "sh", root.scriptPath
@@ -191,7 +204,8 @@ Item {
     stdinEnabled: true
     onStarted: {
       if (root.scriptWritePending) {
-        write("T\n")
+        write((root.pendingScriptForce ? "F" : "N") + "\n")
+        write(root.pendingScriptExpectedToken + "\n")
         write(root.pendingScriptText)
       } else {
         write("A\n")
@@ -203,7 +217,36 @@ Item {
       scriptWriter.stdinEnabled = true
       if (!root.scriptWritePending) return
       if (exitCode === 0) root.finishScriptWrite()
+      else if (exitCode === 4) root.handleScriptWriteConflict()
       else root.failScriptWrite("The script could not be saved. Your text is still in the editor.")
+    }
+  }
+
+  Process {
+    id: scriptStat
+    command: [
+      "/bin/sh", "-c",
+      "if [ -e \"$1\" ]; then stat -L -c '%d:%i:%s:%y' -- \"$1\" 2>/dev/null || echo unknown; else echo missing; fi",
+      "sh", root.scriptPath
+    ]
+    stdout: StdioCollector { id: scriptStatOut; waitForEnd: true }
+
+    onExited: function() {
+      if (!root.scriptReadActive) return
+      root.pendingDiskToken = String(scriptStatOut.text || "").trim()
+      scriptReader.running = true
+    }
+
+    onRunningChanged: {
+      if (!running) {
+        Qt.callLater(function() {
+          if (!scriptStat.running && !scriptReader.running && !scriptProbe.running && root.scriptReadActive) {
+            root.scriptLoaded = false
+            root.scriptDiskToken = ""
+            root.finishScriptRead()
+          }
+        })
+      }
     }
   }
 
@@ -250,6 +293,7 @@ Item {
         root.scriptLoaded = false
         root.scriptFileSeen = true
         root.scriptTruncated = false
+        root.scriptDiskToken = ""
         console.warn("Teleprompter: script file is not valid text; saving will require confirmation")
         root.finishScriptRead()
         return
@@ -258,6 +302,9 @@ Item {
       root.scriptFileSeen = true
       root.scriptTruncated = truncated
       root.overwriteScriptConfirmed = false
+      root.scriptDiskToken = (root.pendingDiskToken !== "" && root.pendingDiskToken !== "missing" && root.pendingDiskToken !== "unknown")
+        ? root.pendingDiskToken
+        : ""
       // Always assign, so an intentionally emptied file clears the display.
       root.scriptText = bounded
       root.scriptRevision += 1
@@ -292,6 +339,7 @@ Item {
         root.scriptLoaded = true
         root.scriptTruncated = false
         root.overwriteScriptConfirmed = false
+        root.scriptDiskToken = "missing"
         if (root.scriptFileSeen) {
           root.scriptText = ""
           root.scriptFileSeen = false
@@ -302,6 +350,7 @@ Item {
         // Do not present the starter sample as if it were the file content.
         if (!root.scriptFileSeen) root.scriptText = ""
         root.scriptLoaded = false
+        root.scriptDiskToken = ""
         console.warn("Teleprompter: script file could not be read; saving will require confirmation")
       }
       root.finishScriptRead()
@@ -320,6 +369,8 @@ Item {
       if (!root.scriptFileSeen) root.scriptText = ""
       root.scriptLoaded = false
       root.scriptTruncated = false
+      root.scriptDiskToken = ""
+      if (scriptStat.running) scriptStat.running = false
       if (scriptReader.running) scriptReader.running = false
       if (scriptProbe.running) scriptProbe.running = false
       if (root.enterEditWhenLoaded) {
@@ -572,8 +623,9 @@ Item {
       return
     }
     root.scriptReadActive = true
+    root.pendingDiskToken = ""
     scriptReadTimeout.restart()
-    scriptReader.running = true
+    scriptStat.running = true
   }
 
   function finishScriptRead() {
@@ -603,6 +655,8 @@ Item {
     const written = root.pendingScriptText
     root.scriptWritePending = false
     root.pendingScriptText = ""
+    root.pendingScriptForce = false
+    root.pendingScriptExpectedToken = ""
     root.scriptText = written
     root.scriptSaveError = ""
     if (root.editing) {
@@ -627,11 +681,29 @@ Item {
     scriptWriter.stdinEnabled = true
     root.scriptWritePending = false
     root.pendingScriptText = ""
+    root.pendingScriptForce = false
+    root.pendingScriptExpectedToken = ""
     // Re-arm any overwrite confirmation: the editor text may have changed
     // while the failed write was in flight.
     root.overwriteScriptConfirmed = false
     root.scriptSaveError = String(message || "The script could not be saved.")
     console.warn("Teleprompter: " + root.scriptSaveError)
+  }
+
+  function handleScriptWriteConflict() {
+    if (!root.scriptWritePending) return
+    scriptWriteTimeout.stop()
+    scriptWriter.stdinEnabled = true
+    root.scriptWritePending = false
+    root.pendingScriptText = ""
+    root.pendingScriptForce = false
+    root.pendingScriptExpectedToken = ""
+    root.overwriteScriptConfirmed = false
+    root.editorScriptRevision = -1
+    root.editorDiskToken = ""
+    root.scriptSaveError = "The script changed on disk before it could be saved. Press Save again to overwrite."
+    console.warn("Teleprompter: " + root.scriptSaveError)
+    root.loadScript()
   }
 
   function loadSettings() {
@@ -946,6 +1018,7 @@ Item {
       return
     }
     root.editorScriptRevision = root.scriptLoaded ? root.scriptRevision : -1
+    root.editorDiskToken = root.scriptLoaded ? root.scriptDiskToken : ""
     root.overwriteScriptConfirmed = false
     root.scriptSaveError = ""
     scriptEditorView.text = root.scriptText
@@ -967,7 +1040,9 @@ Item {
     if (root.scriptReadBusy) return
     const readSynced = root.scriptLoaded
       && root.editorScriptRevision === root.scriptRevision
+      && root.editorDiskToken !== ""
     if ((!readSynced || root.scriptTruncated) && !root.overwriteScriptConfirmed) {
+      root.scriptSaveError = ""
       root.overwriteScriptConfirmed = true
       return
     }
@@ -979,6 +1054,8 @@ Item {
     // silently keeping the old content.
     root.scriptSaveError = ""
     root.pendingScriptText = bounded
+    root.pendingScriptForce = root.overwriteScriptConfirmed
+    root.pendingScriptExpectedToken = root.editorDiskToken
     root.scriptWritePending = true
     root.overwriteScriptConfirmed = false
     scriptWriteTimeout.restart()
