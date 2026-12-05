@@ -5,9 +5,9 @@ import Quickshell.Io
 import Quickshell.Hyprland
 import Quickshell.Wayland
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Commons as Commons
+import "TeleprompterUtils.js" as Utils
 
 Item {
   id: root
@@ -24,6 +24,7 @@ Item {
   property bool settingsOpen: false
   property bool layoutTransitionsReady: false
   property bool settingsLoaded: false
+  property bool playWhenSettingsLoaded: false
   property bool remapping: false
   property bool closeRecoveryAttempted: false
   property bool dragLayerReady: false
@@ -76,8 +77,8 @@ Item {
 
   readonly property int edgePad: 16
   readonly property int topPad: 12
-  readonly property int stageW: dragStage.width > 0 ? dragStage.width : (activeScreen ? activeScreen.width : 1366)
-  readonly property int stageH: dragStage.height > 0 ? dragStage.height : (activeScreen ? activeScreen.height : 768)
+  readonly property int stageW: (dragWindow.visible && dragWindow.stageWidth > 0) ? dragWindow.stageWidth : (activeScreen ? activeScreen.width : 1366)
+  readonly property int stageH: (dragWindow.visible && dragWindow.stageHeight > 0) ? dragWindow.stageHeight : (activeScreen ? activeScreen.height : 768)
   readonly property int multiScreenExtraHeight: Quickshell.screens.length > 1 ? 28 : 0
   readonly property int settingsExtraHeight: (!root.editing && root.settingsOpen) ? (68 + multiScreenExtraHeight) : 0
 
@@ -95,52 +96,35 @@ Item {
     if (root.posAnchor === "top-left" || root.posAnchor === "bottom-left") return Math.min(maxX, edgePad)
     if (root.posAnchor === "top-right" || root.posAnchor === "bottom-right") return Math.max(0, maxX - edgePad)
     if (root.posAnchor === "top-center" || root.posAnchor === "center" || root.posAnchor === "bottom-center") return Math.round(maxX / 2)
-    if (stageInput.mode === "drag" && root.posX >= 0) return root.clamp(root.posX, 0, maxX)
-    if (root.posRelX >= 0) return root.clamp(Math.round(root.posRelX * maxX), 0, maxX)
-    return root.posX >= 0 ? root.clamp(root.posX, 0, maxX) : Math.round(maxX / 2)
+    if (dragWindow.mode === "drag" && root.posX >= 0) return Utils.clamp(root.posX, 0, maxX)
+    if (root.posRelX >= 0) return Utils.clamp(Math.round(root.posRelX * maxX), 0, maxX)
+    return root.posX >= 0 ? Utils.clamp(root.posX, 0, maxX) : Math.round(maxX / 2)
   }
   property int cardY: {
     const maxY = Math.max(0, stageH - cardH)
     if (root.posAnchor === "top-left" || root.posAnchor === "top-center" || root.posAnchor === "top-right") return Math.min(maxY, topPad)
     if (root.posAnchor === "bottom-left" || root.posAnchor === "bottom-center" || root.posAnchor === "bottom-right") return Math.max(0, maxY - edgePad)
     if (root.posAnchor === "center") return Math.round(maxY / 2)
-    if (stageInput.mode === "drag" || root.posRelY < 0) return root.clamp(root.posY, 0, maxY)
-    return root.clamp(Math.round(root.posRelY * maxY), 0, maxY)
+    if (dragWindow.mode === "drag" || root.posRelY < 0) return Utils.clamp(root.posY, 0, maxY)
+    return Utils.clamp(Math.round(root.posRelY * maxY), 0, maxY)
   }
 
   Behavior on cardX {
-    enabled: root.layoutTransitionsReady && stageInput.mode === ""
+    enabled: root.layoutTransitionsReady && dragWindow.mode === ""
     NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
   }
   Behavior on cardY {
-    enabled: root.layoutTransitionsReady && stageInput.mode === ""
+    enabled: root.layoutTransitionsReady && dragWindow.mode === ""
     NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
   }
   Behavior on cardW {
-    enabled: root.layoutTransitionsReady && stageInput.mode !== "resize"
+    enabled: root.layoutTransitionsReady && dragWindow.mode !== "resize"
     NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
   }
   Behavior on cardH {
-    enabled: root.layoutTransitionsReady && stageInput.mode !== "resize"
+    enabled: root.layoutTransitionsReady && dragWindow.mode !== "resize"
     NumberAnimation { duration: Commons.Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Commons.Style.easeOut }
   }
-
-  readonly property var sizePresets: [
-    { id: "S", alias: "compact", w: 520, h: 155 },
-    { id: "M", alias: "medium",  w: 660, h: 200 },
-    { id: "L", alias: "large",   w: 860, h: 275 },
-    { id: "W", alias: "wide",    w: 1000, h: 190 }
-  ]
-
-  readonly property var placementPresets: [
-    { id: "top-left",      label: "↖" },
-    { id: "top-center",    label: "↑" },
-    { id: "top-right",     label: "↗" },
-    { id: "center",        label: "◎" },
-    { id: "bottom-left",   label: "↙" },
-    { id: "bottom-center", label: "↓" },
-    { id: "bottom-right",  label: "↘" }
-  ]
 
   property string scriptPath: Quickshell.env("HOME") + "/.local/state/omarchy/teleprompter.txt"
   property string settingsPath: Quickshell.env("HOME") + "/.local/state/omarchy/teleprompter-settings.json"
@@ -148,9 +132,26 @@ Item {
   // stall text layout. Scripts over this size are truncated when read.
   readonly property int maxScriptBytes: 131072
   readonly property int maxSettingsBytes: 65536
+  // Script read state. A normal save is only allowed when the editor was
+  // populated from a completed read of the current file.
+  property bool scriptReadActive: false
   property bool scriptReadPending: false
+  property bool scriptLoaded: false
+  property bool scriptFileSeen: false
+  property int scriptRevision: 0
+  property int editorScriptRevision: -1
+  property bool enterEditWhenLoaded: false
   property bool scriptTruncated: false
   property bool overwriteScriptConfirmed: false
+  // Write state. The editor stays open until scriptWriter confirms the write
+  // so a failed save can never look successful or discard the editor text.
+  property bool scriptWritePending: false
+  property string pendingScriptText: ""
+  property string scriptSaveError: ""
+  readonly property bool scriptReadBusy: root.scriptReadActive || root.scriptReadPending
+  readonly property bool scriptSaveBlocked: root.editing && root.scriptReadBusy
+  readonly property bool scriptSaveNeedsConfirm: root.editing && !root.scriptReadBusy
+    && (!root.scriptLoaded || root.editorScriptRevision !== root.scriptRevision || root.scriptTruncated)
   property string scriptText: "I was doing research\nwith like ten tabs open the other day.\n\nI wanted to close everything,\nbut I couldn't\nbecause I needed all of them again later.\n\nSo I added session saving to Recall —\nmy smart bookmark tool\nthat syncs across every device.\n\nOne click saves the whole browser session.\n\nI can close everything,\nkeep my browser clean,\nand jump right back in where I left off.\n\nAnd the best part?\nI can pull up that exact same session\non any of my devices."
 
   readonly property color bg: Commons.Color.menu.background
@@ -158,54 +159,8 @@ Item {
   readonly property color borderCol: Commons.Color.menu.border
   readonly property color accentCol: Commons.Color.accent !== undefined ? Commons.Color.accent : "#89b4fa"
 
-  component ControlButton: Rectangle {
-    id: btn
-    property string label: ""
-    property bool active: false
-    property int buttonWidth: 44
-    property int fontSize: 11
-    readonly property color fgColor: Commons.Color.menu.text
-    readonly property color accentColor: Commons.Color.accent !== undefined ? Commons.Color.accent : "#89b4fa"
-    signal clicked()
-
-    Layout.preferredWidth: buttonWidth
-    Layout.preferredHeight: 24
-    radius: 6
-    color: {
-      if (btnArea.pressed) {
-        return Qt.rgba(btn.fgColor.r, btn.fgColor.g, btn.fgColor.b, 0.22)
-      }
-      if (btn.active) {
-        return Qt.rgba(btn.accentColor.r, btn.accentColor.g, btn.accentColor.b, btnArea.containsMouse ? 0.36 : 0.28)
-      }
-      return Qt.rgba(btn.fgColor.r, btn.fgColor.g, btn.fgColor.b, btnArea.containsMouse ? 0.16 : 0.10)
-    }
-
-    Behavior on color {
-      ColorAnimation { duration: Commons.Style.duration(120) }
-    }
-
-    Text {
-      anchors.centerIn: parent
-      textFormat: Text.PlainText
-      text: btn.label
-      color: btn.fgColor
-      font.family: Commons.Style.font.family
-      font.pixelSize: btn.fontSize
-      font.weight: Font.Medium
-    }
-
-    MouseArea {
-      id: btnArea
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: btn.clicked()
-    }
-  }
-
-  // Watches and writes the script, but never loads it into memory directly.
-  // Content is read through a bounded `head` process below.
+  // Watches the script for external edits. Writes go through `scriptWriter`
+  // below so empty scripts and write failures are handled explicitly.
   FileView {
     id: scriptFile
     path: root.scriptPath
@@ -214,30 +169,177 @@ Item {
     onFileChanged: root.loadScript()
   }
 
+  // Writes the script through stdin into a same-directory temp file, then
+  // renames it over the destination. A failed write leaves the old file
+  // untouched, and an empty script writes a genuinely empty file. The header
+  // handshake lets an abandoned write abort instead of truncating the script.
+  Process {
+    id: scriptWriter
+    command: [
+      "/bin/sh", "-c",
+      "dest=$(readlink -f -- \"$1\" 2>/dev/null) || dest=$1; " +
+      "[ \"$dest\" != \"/\" ] && dest=${dest%/}; " +
+      "tmp=\"$dest.tmp\"; trap 'rm -f -- \"$tmp\"' EXIT HUP INT TERM; " +
+      "IFS= read -r flag || exit 3; " +
+      "[ \"$flag\" = T ] || exit 3; " +
+      "mkdir -p -- \"$(dirname -- \"$dest\")\" || exit 1; " +
+      "cat > \"$tmp\" || exit 1; " +
+      "if [ -e \"$dest\" ]; then chmod --reference=\"$dest\" \"$tmp\" 2>/dev/null || true; fi; " +
+      "mv -f -- \"$tmp\" \"$dest\"",
+      "sh", root.scriptPath
+    ]
+    stdinEnabled: true
+    onStarted: {
+      if (root.scriptWritePending) {
+        write("T\n")
+        write(root.pendingScriptText)
+      } else {
+        write("A\n")
+      }
+      stdinEnabled = false
+    }
+    onExited: function(exitCode) {
+      // Re-open stdin so the next save can reuse this process.
+      scriptWriter.stdinEnabled = true
+      if (!root.scriptWritePending) return
+      if (exitCode === 0) root.finishScriptWrite()
+      else root.failScriptWrite("The script could not be saved. Your text is still in the editor.")
+    }
+  }
+
   Process {
     id: scriptReader
     command: ["head", "-c", String(root.maxScriptBytes + 1), "--", root.scriptPath]
     stdout: StdioCollector { id: scriptReaderOut; waitForEnd: true }
 
     onExited: function(exitCode) {
-      if (exitCode === 0) {
-        const content = String(scriptReaderOut.text || "")
-        const bytes = scriptReaderOut.data ? scriptReaderOut.data.byteLength : 0
-        root.scriptTruncated = bytes > root.maxScriptBytes
+      if (!root.scriptReadActive) return
+      if (exitCode !== 0) {
+        // `head` fails for a missing or unreadable file. Let the probe
+        // distinguish "not created yet" from "exists but cannot be read".
+        scriptProbe.running = true
+        return
+      }
+      const content = String(scriptReaderOut.text || "")
+      const bytes = scriptReaderOut.data ? scriptReaderOut.data.byteLength : 0
+      const truncated = bytes > root.maxScriptBytes
+      let bounded = content
+      if (truncated) {
+        while (bounded.endsWith("\uFFFD")) bounded = bounded.slice(0, -1)
+        bounded = Utils.truncateToUtf8Bytes(bounded, root.maxScriptBytes)
+      }
+      // Qt strips a leading UTF-8 BOM while decoding, so account for it when
+      // checking that the bytes round-tripped. BOMs are common in scripts
+      // written by Windows editors and the text itself is still valid.
+      let bomBytes = 0
+      if (scriptReaderOut.data && scriptReaderOut.data.byteLength >= 3) {
+        try {
+          const head = new Uint8Array(scriptReaderOut.data)
+          if (head[0] === 0xEF && head[1] === 0xBB && head[2] === 0xBF) bomBytes = 3
+        } catch (e) {}
+      }
+      // Even a successful `head` can produce lossy text when the file is not
+      // valid UTF-8 or contains NUL bytes. Writing that decoded text back
+      // would replace the original bytes, so treat the read as unconfirmed.
+      if (!truncated && (bounded.indexOf("\u0000") !== -1
+                         || Utils.utf8ByteLength(bounded) + bomBytes !== bytes)) {
+        // Never leave the onboarding sample looking like the unreadable
+        // file's content; keep the last known text only if it came from a
+        // successful read.
+        if (!root.scriptFileSeen) root.scriptText = ""
+        root.scriptLoaded = false
+        root.scriptFileSeen = true
+        root.scriptTruncated = false
+        console.warn("Teleprompter: script file is not valid text; saving will require confirmation")
+        root.finishScriptRead()
+        return
+      }
+      root.scriptLoaded = true
+      root.scriptFileSeen = true
+      root.scriptTruncated = truncated
+      root.overwriteScriptConfirmed = false
+      // Always assign, so an intentionally emptied file clears the display.
+      root.scriptText = bounded
+      root.scriptRevision += 1
+      if (truncated) {
+        console.warn("Teleprompter: script file exceeded " + root.maxScriptBytes + " bytes and was truncated")
+      }
+      root.finishScriptRead()
+    }
+  }
+
+  // A failed read can mean the script is absent (normal first run) or present
+  // but unreadable. Only the former is safe to treat as a completed read.
+  Process {
+    id: scriptProbe
+    command: [
+      "/bin/sh", "-c",
+      "if [ -e \"$1\" ]; then echo exists; else " +
+      "p=$1; while [ ! -e \"$p\" ]; do n=${p%/*}; [ \"$n\" = \"$p\" ] && break; p=$n; done; " +
+      "if [ -e \"$p\" ] && [ -x \"$p\" ]; then echo missing; else echo unknown; fi; fi",
+      "sh", root.scriptPath
+    ]
+    stdout: StdioCollector { id: scriptProbeOut; waitForEnd: true }
+
+    onExited: function(exitCode) {
+      if (!root.scriptReadActive) return
+      const result = String(scriptProbeOut.text || "").trim()
+      if (result === "missing") {
+        // No script file yet: there is no unread content, so first-run
+        // editing and saving remain normal. Clear text that came from a file
+        // that has since been deleted, but keep the starter sample on a truly
+        // first run.
+        root.scriptLoaded = true
+        root.scriptTruncated = false
         root.overwriteScriptConfirmed = false
-        if (content.length > 0) {
-          root.scriptText = content.length > root.maxScriptBytes
-            ? content.slice(0, root.maxScriptBytes)
-            : content
+        if (root.scriptFileSeen) {
+          root.scriptText = ""
+          root.scriptFileSeen = false
         }
-        if (root.scriptTruncated) {
-          console.warn("Teleprompter: script file exceeded " + root.maxScriptBytes + " bytes and was truncated")
-        }
+        root.scriptRevision += 1
+      } else {
+        // The file exists but cannot be read, or the path cannot be checked.
+        // Do not present the starter sample as if it were the file content.
+        if (!root.scriptFileSeen) root.scriptText = ""
+        root.scriptLoaded = false
+        console.warn("Teleprompter: script file could not be read; saving will require confirmation")
       }
-      if (root.scriptReadPending) {
-        root.scriptReadPending = false
-        Qt.callLater(function() { root.loadScript() })
+      root.finishScriptRead()
+    }
+  }
+
+  Timer {
+    id: scriptReadTimeout
+    interval: 4000
+    repeat: false
+    onTriggered: {
+      if (!root.scriptReadActive) return
+      console.warn("Teleprompter: script read timed out; saving will require confirmation")
+      root.scriptReadActive = false
+      root.scriptReadPending = false
+      if (!root.scriptFileSeen) root.scriptText = ""
+      root.scriptLoaded = false
+      root.scriptTruncated = false
+      if (scriptReader.running) scriptReader.running = false
+      if (scriptProbe.running) scriptProbe.running = false
+      if (root.enterEditWhenLoaded) {
+        root.enterEditWhenLoaded = false
+        Qt.callLater(function() { root.enterEditMode() })
       }
+    }
+  }
+
+  // A write that never reports completion must not trap the editor in a
+  // pending state. The writer is stopped and its late start (if any) aborts
+  // via the header handshake, so the text stays in the editor for a retry.
+  Timer {
+    id: scriptWriteTimeout
+    interval: 5000
+    repeat: false
+    onTriggered: {
+      if (!root.scriptWritePending) return
+      if (scriptWriter.running) scriptWriter.running = false
+      root.failScriptWrite("The script save timed out. Check the file and try again.")
     }
   }
 
@@ -246,6 +348,10 @@ Item {
     id: settingsFile
     path: root.settingsPath
     preload: false
+    atomicWrites: true
+    onSaveFailed: function(error) {
+      console.warn("Teleprompter: settings could not be saved")
+    }
   }
 
   // Distinguish a genuinely missing settings file (first run) from a file that
@@ -276,12 +382,6 @@ Item {
         root.finishSettingsLoad(false)
       }
     }
-
-    onRunningChanged: {
-      if (!running && !root.settingsLoaded && !settingsReader.running) {
-        root.finishSettingsLoad(false)
-      }
-    }
   }
 
   Process {
@@ -293,34 +393,46 @@ Item {
       if (root.settingsLoaded) return
       const bytes = settingsReaderOut.data ? settingsReaderOut.data.byteLength : 0
       let parsed = false
+      let invalidShape = false
       // Only parse a complete, size-limited file; never a truncated one.
       if (exitCode === 0 && bytes > 0 && bytes <= root.maxSettingsBytes) {
         const raw = String(settingsReaderOut.text || "")
         if (raw && raw.trim().length > 0) {
           try {
             const data = JSON.parse(raw)
-            if (typeof data.scrollSpeed === "number") root.scrollSpeed = root.clamp(Math.round(data.scrollSpeed), root.minSpeed, root.maxSpeed)
-            if (typeof data.fontSize === "number") root.fontSize = root.clamp(Math.round(data.fontSize), root.minFontSize, root.maxFontSize)
-            if (typeof data.bgOpacity === "number") root.bgOpacity = root.clamp(data.bgOpacity, root.minOpacity, root.maxOpacity)
-            if (typeof data.panelWidth === "number") root.panelWidth = root.clamp(Math.round(data.panelWidth), root.minPanelWidth, root.maxPanelWidth)
-            if (typeof data.panelHeight === "number") root.panelHeight = root.clamp(Math.round(data.panelHeight), root.minPanelHeight, root.maxPanelHeight)
-            if (typeof data.posAnchor === "string") root.posAnchor = data.posAnchor
-            if (typeof data.posRelX === "number" && data.posRelX >= 0) root.posRelX = root.clamp(data.posRelX, 0, 1)
-            if (typeof data.posRelY === "number" && data.posRelY >= 0) root.posRelY = root.clamp(data.posRelY, 0, 1)
-            if (typeof data.posX === "number" && data.posX >= 0) root.posX = Math.round(data.posX)
-            if (typeof data.posY === "number" && data.posY >= 0) root.posY = Math.round(data.posY)
-            if (typeof data.pinnedMonitor === "string") root.pinnedMonitor = data.pinnedMonitor
-            if (typeof data.monitorLayouts === "object" && data.monitorLayouts !== null) root.monitorLayouts = data.monitorLayouts
-            if (typeof data.mirrored === "boolean") root.mirrored = data.mirrored
-            if (typeof data.countdownEnabled === "boolean") root.countdownEnabled = data.countdownEnabled
-            if (typeof data.showGuide === "boolean") root.showGuide = data.showGuide
-            // Honor an explicitly saved Private preference even when the file
-            // predates the current schema. Files that never stored the setting
-            // fall back to the documented default (Private off).
-            const hasSavedPrivate = typeof data.hideInCapture === "boolean"
-            if (hasSavedPrivate) root.hideInCapture = data.hideInCapture
-            else root.hideInCapture = false
-            parsed = true
+            if (!Utils.settingsAreValid(data)) {
+              invalidShape = true
+            } else {
+              if (typeof data.scrollSpeed === "number") root.scrollSpeed = Utils.clamp(Math.round(data.scrollSpeed), root.minSpeed, root.maxSpeed)
+              if (typeof data.fontSize === "number") root.fontSize = Utils.clamp(Math.round(data.fontSize), root.minFontSize, root.maxFontSize)
+              if (typeof data.bgOpacity === "number") root.bgOpacity = Utils.clamp(data.bgOpacity, root.minOpacity, root.maxOpacity)
+              if (typeof data.panelWidth === "number") root.panelWidth = Utils.clamp(Math.round(data.panelWidth), root.minPanelWidth, root.maxPanelWidth)
+              if (typeof data.panelHeight === "number") root.panelHeight = Utils.clamp(Math.round(data.panelHeight), root.minPanelHeight, root.maxPanelHeight)
+              if (typeof data.posAnchor === "string" && Utils.isPlacementAnchor(data.posAnchor)) root.posAnchor = data.posAnchor
+              if (typeof data.posRelX === "number" && data.posRelX >= 0) root.posRelX = Utils.clamp(data.posRelX, 0, 1)
+              if (typeof data.posRelY === "number" && data.posRelY >= 0) root.posRelY = Utils.clamp(data.posRelY, 0, 1)
+              if (typeof data.posX === "number" && data.posX >= 0) root.posX = Math.round(data.posX)
+              if (typeof data.posY === "number" && data.posY >= 0) root.posY = Math.round(data.posY)
+              if (typeof data.pinnedMonitor === "string") root.pinnedMonitor = data.pinnedMonitor
+              if (typeof data.monitorLayouts === "object" && data.monitorLayouts !== null) root.monitorLayouts = data.monitorLayouts
+              if (typeof data.mirrored === "boolean") root.mirrored = data.mirrored
+              if (typeof data.countdownEnabled === "boolean") root.countdownEnabled = data.countdownEnabled
+              if (typeof data.showGuide === "boolean") root.showGuide = data.showGuide
+              // Honor an explicitly saved Private preference even when the
+              // file predates the current schema. A valid legacy file that
+              // never stored the setting falls back to the documented
+              // default. An unknown future schema without a value is not
+              // safe to guess, so it keeps Private enabled.
+              if (Utils.hasOwn(data, "hideInCapture")) {
+                root.hideInCapture = data.hideInCapture
+              } else if (typeof data.settingsVersion === "number"
+                         && data.settingsVersion > root.settingsSchemaVersion) {
+                root.hideInCapture = true
+              } else {
+                root.hideInCapture = false
+              }
+              parsed = true
+            }
           } catch (e) {}
         }
       } else if (bytes > root.maxSettingsBytes) {
@@ -329,14 +441,11 @@ Item {
       if (parsed) {
         root.finishSettingsLoad(true)
       } else {
-        console.warn("Teleprompter: settings could not be read safely; keeping Private enabled")
-        root.finishSettingsLoad(false)
-      }
-    }
-
-    // Fallback for a process that fails to start (never emits exited).
-    onRunningChanged: {
-      if (!running && !root.settingsLoaded) {
+        if (invalidShape) {
+          console.warn("Teleprompter: settings file has an invalid shape; keeping Private enabled")
+        } else {
+          console.warn("Teleprompter: settings could not be read safely; keeping Private enabled")
+        }
         root.finishSettingsLoad(false)
       }
     }
@@ -363,34 +472,43 @@ Item {
     root.loadSettings()
   }
 
+  Component.onDestruction: {
+    if (saveSettingsTimer.running) {
+      saveSettingsTimer.stop()
+      root.writeSettingsNow()
+    }
+  }
+
   Timer {
     id: saveSettingsTimer
     interval: 300
     repeat: false
-    onTriggered: {
-      if (!root.settingsLoaded) return
-      root.snapshotCurrentMonitorLayout()
-      const payload = {
-        settingsVersion: root.settingsSchemaVersion,
-        scrollSpeed: root.scrollSpeed,
-        fontSize: root.fontSize,
-        bgOpacity: Math.round(root.bgOpacity * 100) / 100,
-        panelWidth: root.panelWidth,
-        panelHeight: root.panelHeight,
-        posAnchor: root.posAnchor,
-        posRelX: Math.round(root.posRelX * 1000) / 1000,
-        posRelY: Math.round(root.posRelY * 1000) / 1000,
-        posX: root.posX,
-        posY: root.posY,
-        pinnedMonitor: root.pinnedMonitor,
-        monitorLayouts: root.monitorLayouts,
-        mirrored: root.mirrored,
-        countdownEnabled: root.countdownEnabled,
-        showGuide: root.showGuide,
-        hideInCapture: root.hideInCapture
-      }
-      settingsFile.setText(JSON.stringify(payload, null, 2))
+    onTriggered: root.writeSettingsNow()
+  }
+
+  function writeSettingsNow() {
+    if (!root.settingsLoaded) return
+    root.snapshotCurrentMonitorLayout()
+    const payload = {
+      settingsVersion: root.settingsSchemaVersion,
+      scrollSpeed: root.scrollSpeed,
+      fontSize: root.fontSize,
+      bgOpacity: Math.round(root.bgOpacity * 100) / 100,
+      panelWidth: root.panelWidth,
+      panelHeight: root.panelHeight,
+      posAnchor: root.posAnchor,
+      posRelX: Math.round(root.posRelX * 1000) / 1000,
+      posRelY: Math.round(root.posRelY * 1000) / 1000,
+      posX: root.posX,
+      posY: root.posY,
+      pinnedMonitor: root.pinnedMonitor,
+      monitorLayouts: root.monitorLayouts,
+      mirrored: root.mirrored,
+      countdownEnabled: root.countdownEnabled,
+      showGuide: root.showGuide,
+      hideInCapture: root.hideInCapture
     }
+    settingsFile.setText(JSON.stringify(payload, null, 2))
   }
 
   IpcHandler {
@@ -406,7 +524,14 @@ Item {
     function setSizePreset(preset: string): void { root.applySizePreset(preset) }
     function setMonitor(monitorName: string): void { root.selectMonitor(monitorName) }
     function nextMonitor(): void { root.cycleMonitor() }
-    function setPrivate(enabled: string): void { root.setHideInCapture(enabled === "true") }
+    // Only explicit boolean words may change Private over IPC; anything else
+    // is ignored rather than silently disabling capture protection.
+    function setPrivate(enabled: string): void {
+      const value = String(enabled).trim().toLowerCase()
+      if (value === "true" || value === "on" || value === "1") root.setHideInCapture(true)
+      else if (value === "false" || value === "off" || value === "0") root.setHideInCapture(false)
+      else console.warn("Teleprompter: ignoring invalid setPrivate argument")
+    }
     function togglePrivate(): void { root.setHideInCapture(!root.hideInCapture) }
     function version(): string { return root.pluginVersion }
   }
@@ -441,16 +566,72 @@ Item {
     }
   }
 
-  function clamp(value, minVal, maxVal) {
-    return Math.max(minVal, Math.min(maxVal, value))
-  }
-
   function loadScript() {
-    if (scriptReader.running) {
+    if (root.scriptReadActive) {
       root.scriptReadPending = true
       return
     }
+    root.scriptReadActive = true
+    scriptReadTimeout.restart()
     scriptReader.running = true
+  }
+
+  function finishScriptRead() {
+    scriptReadTimeout.stop()
+    if (root.scriptReadPending) {
+      root.scriptReadActive = false
+      // Leave scriptReadPending true until the queued read starts so the UI
+      // cannot enable Save in the gap between reads.
+      Qt.callLater(function() { root.startQueuedScriptRead() })
+      return
+    }
+    root.scriptReadActive = false
+    if (root.enterEditWhenLoaded) {
+      root.enterEditWhenLoaded = false
+      Qt.callLater(function() { root.enterEditMode() })
+    }
+  }
+
+  function startQueuedScriptRead() {
+    root.scriptReadPending = false
+    root.loadScript()
+  }
+
+  function finishScriptWrite() {
+    if (!root.scriptWritePending) return
+    scriptWriteTimeout.stop()
+    const written = root.pendingScriptText
+    root.scriptWritePending = false
+    root.pendingScriptText = ""
+    root.scriptText = written
+    root.scriptSaveError = ""
+    if (root.editing) {
+      // If the user kept typing while the write was in flight, keep the editor
+      // open so those newer keystrokes are not lost; a file-change read will
+      // ask for confirmation before the next write.
+      if (scriptEditorView.text === written) {
+        root.overwriteScriptConfirmed = false
+        root.editing = false
+        scrollTimer.resetScroll()
+      }
+    }
+    // Re-read the file we just wrote so the displayed text, truncation state,
+    // and revision always reflect what is actually on disk (and so a missed
+    // file-watch event cannot leave stale state behind).
+    root.loadScript()
+  }
+
+  function failScriptWrite(message) {
+    if (!root.scriptWritePending) return
+    scriptWriteTimeout.stop()
+    scriptWriter.stdinEnabled = true
+    root.scriptWritePending = false
+    root.pendingScriptText = ""
+    // Re-arm any overwrite confirmation: the editor text may have changed
+    // while the failed write was in flight.
+    root.overwriteScriptConfirmed = false
+    root.scriptSaveError = String(message || "The script could not be saved.")
+    console.warn("Teleprompter: " + root.scriptSaveError)
   }
 
   function loadSettings() {
@@ -466,6 +647,12 @@ Item {
     root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
     root.settingsLoaded = true
     settingsLoadTimeout.stop()
+    if (root.playWhenSettingsLoaded) {
+      root.playWhenSettingsLoaded = false
+      if (root.opened && !root.editing) {
+        Qt.callLater(function() { root.startPlayback() })
+      }
+    }
   }
 
   function screenByName(name) {
@@ -508,12 +695,13 @@ Item {
   function restoreMonitorLayout(name) {
     if (!name || !root.monitorLayouts || !root.monitorLayouts[name]) return
     const entry = root.monitorLayouts[name]
-    if (typeof entry.panelWidth === "number") root.panelWidth = clamp(Math.round(entry.panelWidth), root.minPanelWidth, root.maxPanelWidth)
-    if (typeof entry.panelHeight === "number") root.panelHeight = clamp(Math.round(entry.panelHeight), root.minPanelHeight, root.maxPanelHeight)
-    if (typeof entry.posAnchor === "string") root.posAnchor = entry.posAnchor
-    if (typeof entry.posRelX === "number" && entry.posRelX >= 0) root.posRelX = clamp(entry.posRelX, 0, 1)
-    if (typeof entry.posRelY === "number" && entry.posRelY >= 0) root.posRelY = clamp(entry.posRelY, 0, 1)
+    if (typeof entry.panelWidth === "number") root.panelWidth = Utils.clamp(Math.round(entry.panelWidth), root.minPanelWidth, root.maxPanelWidth)
+    if (typeof entry.panelHeight === "number") root.panelHeight = Utils.clamp(Math.round(entry.panelHeight), root.minPanelHeight, root.maxPanelHeight)
+    if (typeof entry.posAnchor === "string" && Utils.isPlacementAnchor(entry.posAnchor)) root.posAnchor = entry.posAnchor
+    root.posRelX = (typeof entry.posRelX === "number" && entry.posRelX >= 0) ? Utils.clamp(entry.posRelX, 0, 1) : -1
+    root.posRelY = (typeof entry.posRelY === "number" && entry.posRelY >= 0) ? Utils.clamp(entry.posRelY, 0, 1) : -1
     root.posX = -1
+    root.posY = 12
   }
 
   function remapPanel() {
@@ -575,7 +763,7 @@ Item {
   }
 
   function setSpeed(nextSpeed) {
-    const clamped = clamp(Math.round(nextSpeed), root.minSpeed, root.maxSpeed)
+    const clamped = Utils.clamp(Math.round(nextSpeed), root.minSpeed, root.maxSpeed)
     if (root.scrollSpeed !== clamped) {
       root.scrollSpeed = clamped
       scheduleSaveSettings()
@@ -583,7 +771,7 @@ Item {
   }
 
   function setFontSize(nextSize) {
-    const clamped = clamp(Math.round(nextSize), root.minFontSize, root.maxFontSize)
+    const clamped = Utils.clamp(Math.round(nextSize), root.minFontSize, root.maxFontSize)
     if (root.fontSize !== clamped) {
       root.fontSize = clamped
       scheduleSaveSettings()
@@ -591,7 +779,7 @@ Item {
   }
 
   function setBgOpacity(nextOpacity) {
-    const clamped = clamp(Math.round(nextOpacity * 100) / 100, root.minOpacity, root.maxOpacity)
+    const clamped = Utils.clamp(Math.round(nextOpacity * 100) / 100, root.minOpacity, root.maxOpacity)
     if (Math.abs(root.bgOpacity - clamped) > 0.005) {
       root.bgOpacity = clamped
       scheduleSaveSettings()
@@ -628,11 +816,11 @@ Item {
   }
 
   function applySizePreset(preset) {
-    for (let i = 0; i < root.sizePresets.length; i++) {
-      const entry = root.sizePresets[i]
+    for (let i = 0; i < Utils.sizePresets.length; i++) {
+      const entry = Utils.sizePresets[i]
       if (entry.id === preset || entry.alias === preset) {
-        root.panelWidth = clamp(entry.w, root.minPanelWidth, root.maxPanelWidth)
-        root.panelHeight = clamp(entry.h, root.minPanelHeight, root.maxPanelHeight)
+        root.panelWidth = Utils.clamp(entry.w, root.minPanelWidth, root.maxPanelWidth)
+        root.panelHeight = Utils.clamp(entry.h, root.minPanelHeight, root.maxPanelHeight)
         scheduleSaveSettings()
         return
       }
@@ -640,37 +828,13 @@ Item {
   }
 
   function applyPlacement(anchor) {
-    for (let i = 0; i < root.placementPresets.length; i++) {
-      if (root.placementPresets[i].id === anchor) {
+    for (let i = 0; i < Utils.placementPresets.length; i++) {
+      if (Utils.placementPresets[i].id === anchor) {
         root.posAnchor = anchor
         scheduleSaveSettings()
         return
       }
     }
-  }
-
-  function formatDuration(seconds) {
-    const s = Math.max(0, Math.round(seconds))
-    const m = Math.floor(s / 60)
-    const rem = s % 60
-    return m > 0 ? (m + "m " + (rem < 10 ? "0" : "") + rem + "s") : (rem + "s")
-  }
-
-  function wordCount(text) {
-    const s = String(text || "")
-    let count = 0
-    let inWord = false
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i)
-      const isSpace = c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 0x00A0
-      if (isSpace) {
-        inWord = false
-      } else if (!inWord) {
-        count += 1
-        inWord = true
-      }
-    }
-    return count
   }
 
   function startPlayback() {
@@ -698,7 +862,12 @@ Item {
   function togglePlay() {
     if (!root.opened) {
       root.open("{}")
-      startPlayback()
+      if (root.settingsLoaded) startPlayback()
+      else root.playWhenSettingsLoaded = true
+      return
+    }
+    if (!root.settingsLoaded) {
+      root.playWhenSettingsLoaded = !root.playWhenSettingsLoaded
       return
     }
     if (root.playing || root.countdownValue > 0) {
@@ -714,6 +883,9 @@ Item {
   }
 
   function open(payloadJson) {
+    // Opening again must not throw away unsaved editor text (including a save
+    // that is still in flight).
+    if (root.opened && root.editing) return
     root.layoutTransitionsReady = false
     root.closeRecoveryAttempted = false
     Hyprland.refreshMonitors()
@@ -724,6 +896,10 @@ Item {
     root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
     root.opened = true
     root.editing = false
+    root.enterEditWhenLoaded = false
+    root.playWhenSettingsLoaded = false
+    root.overwriteScriptConfirmed = false
+    root.scriptSaveError = ""
     root.loadScript()
     // Defer layout animations until after the initial frame so opening does not slide in from (0, 0).
     Qt.callLater(function() {
@@ -736,6 +912,10 @@ Item {
     root.layoutTransitionsReady = false
     root.editing = false
     root.settingsOpen = false
+    root.enterEditWhenLoaded = false
+    root.playWhenSettingsLoaded = false
+    root.overwriteScriptConfirmed = false
+    root.scriptSaveError = ""
     root.opened = false
   }
 
@@ -752,37 +932,60 @@ Item {
   }
 
   function enterEditMode() {
+    if (!root.opened) {
+      root.enterEditWhenLoaded = false
+      return
+    }
+    if (root.scriptWritePending) return
+    root.playWhenSettingsLoaded = false
     stopPlayback()
     root.settingsOpen = false
+    if (root.scriptReadBusy) {
+      // Do not populate the editor from a read that is still in flight.
+      root.enterEditWhenLoaded = true
+      return
+    }
+    root.editorScriptRevision = root.scriptLoaded ? root.scriptRevision : -1
     root.overwriteScriptConfirmed = false
-    scriptEditor.text = root.scriptText
+    root.scriptSaveError = ""
+    scriptEditorView.text = root.scriptText
     root.editing = true
-    Qt.callLater(function() { scriptEditor.forceActiveFocus() })
+    Qt.callLater(function() { scriptEditorView.focusEditor() })
   }
 
   function cancelEdit() {
     root.overwriteScriptConfirmed = false
+    root.scriptSaveError = ""
     root.editing = false
   }
 
   function saveScript(newText) {
-    // Never silently replace an oversized original with the truncated prefix
-    // that was loaded into the editor. The first Save arms confirmation.
-    if (root.scriptTruncated && !root.overwriteScriptConfirmed) {
+    if (!root.editing || root.scriptWritePending) return
+    // A normal save requires a completed read of the current script. While a
+    // read is in flight there is nothing safe to write; after a failed or
+    // stale read the first Save arms an explicit overwrite confirmation.
+    if (root.scriptReadBusy) return
+    const readSynced = root.scriptLoaded
+      && root.editorScriptRevision === root.scriptRevision
+    if ((!readSynced || root.scriptTruncated) && !root.overwriteScriptConfirmed) {
       root.overwriteScriptConfirmed = true
       return
     }
     const text = String(newText || "")
-    const bounded = text.length > root.maxScriptBytes ? text.slice(0, root.maxScriptBytes) : text
-    if (bounded.trim().length > 0) {
-      root.scriptText = bounded
-      scriptFile.setText(bounded)
-      // Only clear the boundary state when the file was actually replaced.
-      root.scriptTruncated = false
-    }
+    const bounded = Utils.utf8ByteLength(text) > root.maxScriptBytes
+      ? Utils.truncateToUtf8Bytes(text, root.maxScriptBytes)
+      : text
+    // Empty scripts are valid; writing them clears the file instead of
+    // silently keeping the old content.
+    root.scriptSaveError = ""
+    root.pendingScriptText = bounded
+    root.scriptWritePending = true
     root.overwriteScriptConfirmed = false
-    root.editing = false
-    scrollTimer.resetScroll()
+    scriptWriteTimeout.restart()
+    // Re-enable stdin defensively in case an earlier exit handler did not run.
+    scriptWriter.stdinEnabled = true
+    // The editor only closes once scriptWriter reports the write succeeded.
+    scriptWriter.running = true
   }
 
   // Keep the no_screen_share layer strictly sized to `card` so Hyprland does not
@@ -850,7 +1053,7 @@ Item {
         Text {
           textFormat: Text.PlainText
           text: root.editing
-            ? ("⠿ Edit (" + root.wordCount(scriptEditor.text) + "w)")
+            ? ("⠿ Edit (" + Utils.wordCount(scriptEditorView.text) + "w)")
             : "⠿ Teleprompter"
           color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.7)
           font.family: Commons.Style.font.family
@@ -865,7 +1068,7 @@ Item {
           text: {
             const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
             const remPx = Math.max(0, maxY - scrollFlick.contentY)
-            return "~" + root.formatDuration(remPx / Math.max(1, root.scrollSpeed))
+            return "~" + Utils.formatDuration(remPx / Math.max(1, root.scrollSpeed))
           }
           color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.45)
           font.family: Commons.Style.font.family
@@ -902,7 +1105,7 @@ Item {
           Layout.preferredWidth: 68
           Layout.preferredHeight: 24
 
-          readonly property real ratio: root.clamp((root.scrollSpeed - root.minSpeed) / (root.maxSpeed - root.minSpeed), 0, 1)
+          readonly property real ratio: Utils.clamp((root.scrollSpeed - root.minSpeed) / (root.maxSpeed - root.minSpeed), 0, 1)
 
           Rectangle {
             id: track
@@ -946,7 +1149,7 @@ Item {
             preventStealing: true
 
             function updateFromX(mouseX) {
-              const localX = root.clamp(mouseX - track.x, 0, track.width)
+              const localX = Utils.clamp(mouseX - track.x, 0, track.width)
               const frac = track.width > 0 ? (localX / track.width) : 0
               root.setSpeed(root.minSpeed + frac * (root.maxSpeed - root.minSpeed))
             }
@@ -1000,31 +1203,35 @@ Item {
 
         ControlButton {
           visible: root.editing
+          enabled: !root.scriptWritePending
           buttonWidth: 42
           label: "Clear"
-          onClicked: {
-            scriptEditor.text = ""
-            scriptEditor.forceActiveFocus()
-          }
+          onClicked: scriptEditorView.clearEditor()
         }
 
         ControlButton {
           visible: root.editing
+          enabled: !root.scriptWritePending
           buttonWidth: 48
           label: "Cancel"
           onClicked: root.cancelEdit()
         }
 
         ControlButton {
-          buttonWidth: root.editing && root.scriptTruncated ? 52 : 38
+          enabled: !root.scriptWritePending
+          buttonWidth: root.editing && (root.scriptWritePending || root.scriptSaveBlocked || root.scriptSaveNeedsConfirm) ? 68 : 38
           label: root.editing
-            ? (root.scriptTruncated
-                ? (root.overwriteScriptConfirmed ? "Confirm" : "Save…")
-                : "Save")
+            ? (root.scriptWritePending
+                ? "Saving…"
+                : (root.scriptSaveBlocked
+                    ? "Loading…"
+                    : (root.scriptSaveNeedsConfirm
+                        ? (root.overwriteScriptConfirmed ? "Confirm" : "Save…")
+                        : "Save")))
             : "Edit"
           active: root.editing
           onClicked: {
-            if (root.editing) root.saveScript(scriptEditor.text)
+            if (root.editing) root.saveScript(scriptEditorView.text)
             else root.enterEditMode()
           }
         }
@@ -1056,12 +1263,12 @@ Item {
           width: {
             const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
             if (maxY <= 0) return 0
-            return parent.width * root.clamp(scrollFlick.contentY / maxY, 0, 1)
+            return parent.width * Utils.clamp(scrollFlick.contentY / maxY, 0, 1)
           }
         }
       }
 
-      ColumnLayout {
+      SettingsDrawer {
         id: settingsDrawer
         visible: !root.editing && root.settingsOpen
         anchors.top: progressTrack.bottom
@@ -1070,181 +1277,39 @@ Item {
         anchors.right: parent.right
         anchors.leftMargin: 12
         anchors.rightMargin: 12
-        spacing: 4
-
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: 4
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Size"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 10
-            Layout.preferredWidth: 26
-          }
-
-          Repeater {
-            model: root.sizePresets
-            delegate: ControlButton {
-              id: sizeBtn
-              required property var modelData
-              buttonWidth: 24
-              label: sizeBtn.modelData.id
-              active: root.panelWidth === sizeBtn.modelData.w && root.panelHeight === sizeBtn.modelData.h
-              onClicked: root.applySizePreset(sizeBtn.modelData.id)
-            }
-          }
-
-          Item { Layout.preferredWidth: 6 }
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Place"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 10
-            Layout.preferredWidth: 28
-          }
-
-          Repeater {
-            model: root.placementPresets
-            delegate: ControlButton {
-              id: placeBtn
-              required property var modelData
-              buttonWidth: 24
-              label: placeBtn.modelData.label
-              active: root.posAnchor === placeBtn.modelData.id
-              onClicked: root.applyPlacement(placeBtn.modelData.id)
-            }
-          }
-
-          Item { Layout.fillWidth: true }
+        fg: root.fg
+        panelWidth: root.panelWidth
+        panelHeight: root.panelHeight
+        posAnchor: root.posAnchor
+        fontSize: root.fontSize
+        bgOpacity: root.bgOpacity
+        countdownEnabled: root.countdownEnabled
+        mirrored: root.mirrored
+        showGuide: root.showGuide
+        hideInCapture: root.hideInCapture
+        pluginVersion: root.pluginVersion
+        pinnedMonitor: root.pinnedMonitor
+        activeScreenName: root.activeScreenName
+        sizePresets: Utils.sizePresets
+        placementPresets: Utils.placementPresets
+        onSizePresetSelected: function(presetId) { root.applySizePreset(presetId) }
+        onPlacementSelected: function(anchorId) { root.applyPlacement(anchorId) }
+        onFontSizeDelta: function(delta) { root.setFontSize(root.fontSize + delta) }
+        onCycleOpacityRequested: root.cycleOpacity()
+        onToggleCountdownRequested: {
+          root.countdownEnabled = !root.countdownEnabled
+          root.scheduleSaveSettings()
         }
-
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: 4
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Text"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 10
-            Layout.preferredWidth: 26
-          }
-
-          ControlButton { buttonWidth: 26; label: "A-"; onClicked: root.setFontSize(root.fontSize - 2) }
-          Text {
-            textFormat: Text.PlainText
-            text: root.fontSize + "px"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.75)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 10
-            horizontalAlignment: Text.AlignHCenter
-            Layout.preferredWidth: 28
-          }
-          ControlButton { buttonWidth: 26; label: "A+"; onClicked: root.setFontSize(root.fontSize + 2) }
-
-          Item { Layout.preferredWidth: 6 }
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Bg"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 10
-          }
-          ControlButton { buttonWidth: 36; label: Math.round(root.bgOpacity * 100) + "%"; onClicked: root.cycleOpacity() }
-
-          Item { Layout.preferredWidth: 6 }
-
-          ControlButton {
-            buttonWidth: 34
-            label: "3s"
-            active: root.countdownEnabled
-            onClicked: {
-              root.countdownEnabled = !root.countdownEnabled
-              root.scheduleSaveSettings()
-            }
-          }
-
-          ControlButton {
-            buttonWidth: 44
-            label: "Mirror"
-            active: root.mirrored
-            onClicked: {
-              root.mirrored = !root.mirrored
-              root.scheduleSaveSettings()
-            }
-          }
-
-          ControlButton {
-            buttonWidth: 40
-            label: "Guide"
-            active: root.showGuide
-            onClicked: {
-              root.showGuide = !root.showGuide
-              root.scheduleSaveSettings()
-            }
-          }
-
-          ControlButton {
-            buttonWidth: 46
-            label: "Private"
-            active: root.hideInCapture
-            onClicked: root.setHideInCapture(!root.hideInCapture)
-          }
-
-          Item { Layout.fillWidth: true }
-
-          Text {
-            textFormat: Text.PlainText
-            text: "v" + root.pluginVersion
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.4)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 10
-          }
+        onToggleMirroredRequested: {
+          root.mirrored = !root.mirrored
+          root.scheduleSaveSettings()
         }
-
-        RowLayout {
-          visible: Quickshell.screens.length > 1
-          Layout.fillWidth: true
-          spacing: 4
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Disp"
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-            font.family: Commons.Style.font.family
-            font.pixelSize: 10
-            Layout.preferredWidth: 26
-          }
-
-          ControlButton {
-            buttonWidth: 36
-            label: "Auto"
-            active: root.pinnedMonitor === ""
-            onClicked: root.selectMonitor("auto")
-          }
-
-          Repeater {
-            model: Quickshell.screens
-            delegate: ControlButton {
-              id: screenBtn
-              required property var modelData
-              readonly property string screenName: String(screenBtn.modelData.name || "")
-              buttonWidth: Math.max(42, screenName.length * 7 + 14)
-              label: screenName
-              active: root.pinnedMonitor === screenName || (root.pinnedMonitor === "" && root.activeScreenName === screenName)
-              onClicked: root.selectMonitor(screenName)
-            }
-          }
-
-          Item { Layout.fillWidth: true }
+        onToggleGuideRequested: {
+          root.showGuide = !root.showGuide
+          root.scheduleSaveSettings()
         }
+        onTogglePrivateRequested: root.setHideInCapture(!root.hideInCapture)
+        onMonitorSelected: function(monitorName) { root.selectMonitor(monitorName) }
       }
 
       Rectangle {
@@ -1318,7 +1383,8 @@ Item {
           y: 14
           width: scrollFlick.width
           textFormat: Text.PlainText
-          wrapMode: Text.WordWrap
+          // Wrap inside long unbroken words too (URLs, identifiers).
+          wrapMode: Text.Wrap
           text: root.scriptText
           color: root.fg
           font.family: Commons.Style.font.family
@@ -1354,84 +1420,27 @@ Item {
         }
       }
 
-      Rectangle {
-        id: editorWarning
-        visible: root.editing && root.scriptTruncated
+      ScriptEditorView {
+        id: scriptEditorView
+        visible: root.editing
         anchors.top: controls.bottom
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.topMargin: 6
-        anchors.leftMargin: 12
-        anchors.rightMargin: 12
-        height: visible ? 40 : 0
-        radius: 6
-        color: Qt.rgba(0.95, 0.65, 0.2, 0.18)
-        border.width: 1
-        border.color: Qt.rgba(0.95, 0.65, 0.2, 0.45)
-
-        Text {
-          anchors.fill: parent
-          anchors.margins: 7
-          verticalAlignment: Text.AlignVCenter
-          wrapMode: Text.WordWrap
-          textFormat: Text.PlainText
-          text: root.overwriteScriptConfirmed
-            ? "Press Save again to overwrite the original file and discard its unseen remainder."
-            : "This file is larger than " + Math.round(root.maxScriptBytes / 1024)
-              + " KiB. Only the first part is shown; saving replaces the original."
-          color: root.fg
-          font.family: Commons.Style.font.family
-          font.pixelSize: 10
-        }
-      }
-
-      ScrollView {
-        visible: root.editing
-        anchors.top: editorWarning.visible ? editorWarning.bottom : controls.bottom
-        anchors.left: parent.left
-        anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.margins: 12
-        anchors.bottomMargin: 16
-        anchors.topMargin: 6
-        clip: true
-
-        TextArea {
-          id: scriptEditor
-          color: root.fg
-          font.family: Commons.Style.font.family
-          font.pixelSize: 14
-          wrapMode: TextEdit.Wrap
-          padding: 10
-          selectByMouse: true
-          onTextChanged: {
-            if (text.length > root.maxScriptBytes) {
-              const capped = text.slice(0, root.maxScriptBytes)
-              const pos = Math.min(cursorPosition, capped.length)
-              text = capped
-              cursorPosition = pos
-            }
-            // Any edit re-arms the oversized-script confirmation so it always
-            // reflects the exact text the user is about to write.
-            if (root.overwriteScriptConfirmed) root.overwriteScriptConfirmed = false
-          }
-          background: Rectangle {
-            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
-            border.width: 1
-            border.color: Qt.rgba(root.borderCol.r, root.borderCol.g, root.borderCol.b, 0.35)
-            radius: 8
-          }
-          Keys.onEscapePressed: root.cancelEdit()
-          Keys.onPressed: function(event) {
-            if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_S || event.key === Qt.Key_Return)) {
-              event.accepted = true
-              // Key repeat must not double-fire Save and bypass the oversized
-              // script confirmation.
-              if (event.isAutoRepeat) return
-              root.saveScript(scriptEditor.text)
-            }
-          }
-        }
+        fg: root.fg
+        borderCol: root.borderCol
+        maxScriptBytes: root.maxScriptBytes
+        scriptSaveError: root.scriptSaveError
+        scriptSaveBlocked: root.scriptSaveBlocked
+        scriptSaveNeedsConfirm: root.scriptSaveNeedsConfirm
+        scriptLoaded: root.scriptLoaded
+        editorScriptRevision: root.editorScriptRevision
+        scriptRevision: root.scriptRevision
+        overwriteScriptConfirmed: root.overwriteScriptConfirmed
+        scriptWritePending: root.scriptWritePending
+        onCancelRequested: root.cancelEdit()
+        onSaveRequested: function(text) { root.saveScript(text) }
+        onOverwriteConfirmInvalidated: root.overwriteScriptConfirmed = false
       }
 
       // Visual grip only; pointer handling lives in dragWindow.
@@ -1441,7 +1450,9 @@ Item {
         anchors.bottom: parent.bottom
         width: 18
         height: 18
-        opacity: (stageInput.mode === "resize" || stageInput.hoveredResize) ? 0.9 : 0.35
+        opacity: (root.editing || root.settingsOpen)
+          ? 0
+          : ((dragWindow.mode === "resize" || dragWindow.hoveredResize) ? 0.9 : 0.35)
 
         Rectangle {
           width: 9
@@ -1492,7 +1503,7 @@ Item {
 
         onTriggered: {
           const now = Date.now()
-          const dtSec = root.clamp((now - lastTickMs) / 1000.0, 0.001, 0.1)
+          const dtSec = Utils.clamp((now - lastTickMs) / 1000.0, 0.001, 0.1)
           lastTickMs = now
 
           const maxY = Math.max(0, scrollFlick.contentHeight - scrollFlick.height)
@@ -1509,135 +1520,43 @@ Item {
     }
   }
 
-  // Stationary, fully transparent helper layer without no_screen_share that catches
-  // only the header drag strip and resize corner so moving `panel` never causes pointer oscillation.
-  PanelWindow {
+  DragStage {
     id: dragWindow
-    visible: root.panelVisible && root.dragLayerReady
-    screen: root.activeScreen
-
-    WlrLayershell.namespace: "omarchy-teleprompter-drag"
-    WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-    exclusionMode: ExclusionMode.Ignore
-    color: "transparent"
-
-    anchors {
-      top: true
-      bottom: true
-      left: true
-      right: true
+    panelVisible: root.panelVisible
+    dragLayerReady: root.dragLayerReady
+    activeScreen: root.activeScreen
+    editing: root.editing
+    settingsOpen: root.settingsOpen
+    cardX: root.cardX
+    cardY: root.cardY
+    cardW: root.cardW
+    cardH: root.cardH
+    dragStripWidth: controls.x + headerDragSpacer.x + headerDragSpacer.width
+    posAnchor: root.posAnchor
+    posRelX: root.posRelX
+    posRelY: root.posRelY
+    edgePad: root.edgePad
+    minPanelWidth: root.minPanelWidth
+    maxPanelWidth: root.maxPanelWidth
+    minPanelHeight: root.minPanelHeight
+    maxPanelHeight: root.maxPanelHeight
+    onDragStarted: function(x, y, relX, relY) {
+      root.posX = x
+      root.posY = y
+      root.posRelX = relX
+      root.posRelY = relY
+      root.posAnchor = "custom"
     }
-
-    mask: stageInput.pressed && stageInput.mode !== "" ? null : idleInputMask
-
-    Region {
-      id: idleInputMask
-      item: root.panelVisible ? dragZoneProxy : null
-      Region { item: root.panelVisible ? resizeZoneProxy : null }
+    onDragMoved: function(x, y, relX, relY) {
+      root.posX = x
+      root.posY = y
+      root.posRelX = relX
+      root.posRelY = relY
     }
-
-    Item {
-      id: dragStage
-      anchors.fill: parent
-
-      Item {
-        id: dragZoneProxy
-        x: root.cardX
-        y: root.cardY
-        width: Math.max(100, controls.x + headerDragSpacer.x + headerDragSpacer.width)
-        height: 42
-      }
-
-      Item {
-        id: resizeZoneProxy
-        x: root.cardX + root.cardW - 20
-        y: root.cardY + root.cardH - 20
-        width: 20
-        height: 20
-      }
-
-      MouseArea {
-        id: stageInput
-        anchors.fill: parent
-        hoverEnabled: true
-        preventStealing: true
-
-        property string mode: ""
-        property point startCursor: Qt.point(0, 0)
-        property point startCardPos: Qt.point(0, 0)
-        property size startCardSize: Qt.size(0, 0)
-
-        readonly property bool hoveredResize: containsMouse && inResizeZone(mouseX, mouseY)
-        readonly property bool hoveredDrag: containsMouse && inDragZone(mouseX, mouseY)
-
-        function inResizeZone(mx, my) {
-          return mx >= resizeZoneProxy.x && mx <= resizeZoneProxy.x + resizeZoneProxy.width
-            && my >= resizeZoneProxy.y && my <= resizeZoneProxy.y + resizeZoneProxy.height
-        }
-
-        function inDragZone(mx, my) {
-          return mx >= dragZoneProxy.x && mx <= dragZoneProxy.x + dragZoneProxy.width
-            && my >= dragZoneProxy.y && my <= dragZoneProxy.y + dragZoneProxy.height
-        }
-
-        cursorShape: {
-          if (mode === "drag") return Qt.ClosedHandCursor
-          if (mode === "resize" || hoveredResize) return Qt.SizeFDiagCursor
-          if (hoveredDrag) return Qt.SizeAllCursor
-          return Qt.ArrowCursor
-        }
-
-        onPressed: function(mouse) {
-          if (inResizeZone(mouse.x, mouse.y)) {
-            mode = "resize"
-            startCursor = Qt.point(mouse.x, mouse.y)
-            startCardSize = Qt.size(root.cardW, root.cardH)
-          } else if (inDragZone(mouse.x, mouse.y)) {
-            mode = "drag"
-            startCursor = Qt.point(mouse.x, mouse.y)
-            startCardPos = Qt.point(root.cardX, root.cardY)
-            root.posX = root.cardX
-            root.posY = root.cardY
-            const maxX = Math.max(1, dragStage.width - root.cardW)
-            const maxY = Math.max(1, dragStage.height - root.cardH)
-            root.posRelX = root.clamp(root.cardX / maxX, 0, 1)
-            root.posRelY = root.clamp(root.cardY / maxY, 0, 1)
-            root.posAnchor = "custom"
-          } else {
-            mode = ""
-            mouse.accepted = false
-          }
-        }
-
-        onPositionChanged: function(mouse) {
-          if (!pressed || mode === "") return
-          if (mode === "drag") {
-            const maxX = Math.max(0, dragStage.width - root.cardW)
-            const maxY = Math.max(0, dragStage.height - root.cardH)
-            const nextX = root.clamp(Math.round(startCardPos.x + (mouse.x - startCursor.x)), 0, maxX)
-            const nextY = root.clamp(Math.round(startCardPos.y + (mouse.y - startCursor.y)), 0, maxY)
-            root.posX = nextX
-            root.posY = nextY
-            root.posRelX = maxX > 0 ? (nextX / maxX) : 0.5
-            root.posRelY = maxY > 0 ? (nextY / maxY) : 0
-          } else if (mode === "resize") {
-            const screenMaxW = Math.max(240, dragStage.width - root.cardX)
-            const screenMaxH = Math.max(110, dragStage.height - root.cardY)
-            root.panelWidth = root.clamp(Math.round(startCardSize.width + (mouse.x - startCursor.x)), Math.min(root.minPanelWidth, screenMaxW), Math.min(root.maxPanelWidth, screenMaxW))
-            root.panelHeight = root.clamp(Math.round(startCardSize.height + (mouse.y - startCursor.y)), Math.min(root.minPanelHeight, screenMaxH), Math.min(root.maxPanelHeight, screenMaxH))
-          }
-        }
-
-        onReleased: {
-          if (mode !== "") root.scheduleSaveSettings()
-          mode = ""
-        }
-        onCanceled: {
-          if (mode !== "") root.scheduleSaveSettings()
-          mode = ""
-        }
-      }
+    onResized: function(w, h) {
+      root.panelWidth = w
+      root.panelHeight = h
     }
+    onInteractionEnded: root.scheduleSaveSettings()
   }
 }
