@@ -14,7 +14,7 @@ Item {
 
   property var shell: null
   property var manifest: null
-  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.1"
+  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : "1.1.2"
   // Bumped when a setting's default changes so older state files can migrate.
   readonly property int settingsSchemaVersion: 2
 
@@ -142,6 +142,11 @@ Item {
 
   property string scriptPath: Quickshell.env("HOME") + "/.local/state/omarchy/teleprompter.txt"
   property string settingsPath: Quickshell.env("HOME") + "/.local/state/omarchy/teleprompter-settings.json"
+  // Bound file reads so a giant state file cannot exhaust the shell's memory or
+  // stall text layout. Scripts over this size are truncated when read.
+  readonly property int maxScriptBytes: 131072
+  readonly property int maxSettingsBytes: 65536
+  property bool scriptReadPending: false
   property string scriptText: "I was doing research\nwith like ten tabs open the other day.\n\nI wanted to close everything,\nbut I couldn't\nbecause I needed all of them again later.\n\nSo I added session saving to Recall —\nmy smart bookmark tool\nthat syncs across every device.\n\nOne click saves the whole browser session.\n\nI can close everything,\nkeep my browser clean,\nand jump right back in where I left off.\n\nAnd the best part?\nI can pull up that exact same session\non any of my devices."
 
   readonly property color bg: Commons.Color.menu.background
@@ -195,53 +200,104 @@ Item {
     }
   }
 
+  // Watches and writes the script, but never loads it into memory directly.
+  // Content is read through a bounded `head` process below.
   FileView {
     id: scriptFile
     path: root.scriptPath
     watchChanges: true
-    onLoaded: {
-      const content = scriptFile.text()
-      if (content && content.trim().length > 0) {
-        root.scriptText = content
+    preload: false
+    onFileChanged: root.loadScript()
+  }
+
+  Process {
+    id: scriptReader
+    command: ["head", "-c", String(root.maxScriptBytes + 1), "--", root.scriptPath]
+    stdout: StdioCollector { id: scriptReaderOut; waitForEnd: true }
+
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        const content = String(scriptReaderOut.text || "")
+        if (content.length > 0) {
+          root.scriptText = content.length > root.maxScriptBytes
+            ? content.slice(0, root.maxScriptBytes)
+            : content
+        }
+        const bytes = scriptReaderOut.data ? scriptReaderOut.data.byteLength : 0
+        if (bytes > root.maxScriptBytes) {
+          console.warn("Teleprompter: script file exceeded " + root.maxScriptBytes + " bytes and was truncated")
+        }
+      }
+      if (root.scriptReadPending) {
+        root.scriptReadPending = false
+        Qt.callLater(function() { root.loadScript() })
       }
     }
   }
 
+  // Writer only; reading goes through the bounded process below.
   FileView {
     id: settingsFile
     path: root.settingsPath
-    onLoaded: {
-      const raw = settingsFile.text()
-      if (raw && raw.trim().length > 0) {
-        try {
-          const data = JSON.parse(raw)
-          if (typeof data.scrollSpeed === "number") root.scrollSpeed = root.clamp(Math.round(data.scrollSpeed), root.minSpeed, root.maxSpeed)
-          if (typeof data.fontSize === "number") root.fontSize = root.clamp(Math.round(data.fontSize), root.minFontSize, root.maxFontSize)
-          if (typeof data.bgOpacity === "number") root.bgOpacity = root.clamp(data.bgOpacity, root.minOpacity, root.maxOpacity)
-          if (typeof data.panelWidth === "number") root.panelWidth = root.clamp(Math.round(data.panelWidth), root.minPanelWidth, root.maxPanelWidth)
-          if (typeof data.panelHeight === "number") root.panelHeight = root.clamp(Math.round(data.panelHeight), root.minPanelHeight, root.maxPanelHeight)
-          if (typeof data.posAnchor === "string") root.posAnchor = data.posAnchor
-          if (typeof data.posRelX === "number" && data.posRelX >= 0) root.posRelX = root.clamp(data.posRelX, 0, 1)
-          if (typeof data.posRelY === "number" && data.posRelY >= 0) root.posRelY = root.clamp(data.posRelY, 0, 1)
-          if (typeof data.posX === "number" && data.posX >= 0) root.posX = Math.round(data.posX)
-          if (typeof data.posY === "number" && data.posY >= 0) root.posY = Math.round(data.posY)
-          if (typeof data.pinnedMonitor === "string") root.pinnedMonitor = data.pinnedMonitor
-          if (typeof data.monitorLayouts === "object" && data.monitorLayouts !== null) root.monitorLayouts = data.monitorLayouts
-          if (typeof data.mirrored === "boolean") root.mirrored = data.mirrored
-          if (typeof data.countdownEnabled === "boolean") root.countdownEnabled = data.countdownEnabled
-          if (typeof data.showGuide === "boolean") root.showGuide = data.showGuide
-          const legacySettings = typeof data.settingsVersion !== "number" || data.settingsVersion < root.settingsSchemaVersion
-          if (legacySettings) root.hideInCapture = false
-          else if (typeof data.hideInCapture === "boolean") root.hideInCapture = data.hideInCapture
-          root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
-        } catch (e) {}
+    preload: false
+  }
+
+  Process {
+    id: settingsReader
+    command: ["head", "-c", String(root.maxSettingsBytes + 1), "--", root.settingsPath]
+    stdout: StdioCollector { id: settingsReaderOut; waitForEnd: true }
+
+    onExited: function(exitCode) {
+      const bytes = settingsReaderOut.data ? settingsReaderOut.data.byteLength : 0
+      // Only parse a complete, size-limited file; never a truncated one.
+      if (exitCode === 0 && bytes > 0 && bytes <= root.maxSettingsBytes) {
+        const raw = String(settingsReaderOut.text || "")
+        if (raw && raw.trim().length > 0) {
+          try {
+            const data = JSON.parse(raw)
+            if (typeof data.scrollSpeed === "number") root.scrollSpeed = root.clamp(Math.round(data.scrollSpeed), root.minSpeed, root.maxSpeed)
+            if (typeof data.fontSize === "number") root.fontSize = root.clamp(Math.round(data.fontSize), root.minFontSize, root.maxFontSize)
+            if (typeof data.bgOpacity === "number") root.bgOpacity = root.clamp(data.bgOpacity, root.minOpacity, root.maxOpacity)
+            if (typeof data.panelWidth === "number") root.panelWidth = root.clamp(Math.round(data.panelWidth), root.minPanelWidth, root.maxPanelWidth)
+            if (typeof data.panelHeight === "number") root.panelHeight = root.clamp(Math.round(data.panelHeight), root.minPanelHeight, root.maxPanelHeight)
+            if (typeof data.posAnchor === "string") root.posAnchor = data.posAnchor
+            if (typeof data.posRelX === "number" && data.posRelX >= 0) root.posRelX = root.clamp(data.posRelX, 0, 1)
+            if (typeof data.posRelY === "number" && data.posRelY >= 0) root.posRelY = root.clamp(data.posRelY, 0, 1)
+            if (typeof data.posX === "number" && data.posX >= 0) root.posX = Math.round(data.posX)
+            if (typeof data.posY === "number" && data.posY >= 0) root.posY = Math.round(data.posY)
+            if (typeof data.pinnedMonitor === "string") root.pinnedMonitor = data.pinnedMonitor
+            if (typeof data.monitorLayouts === "object" && data.monitorLayouts !== null) root.monitorLayouts = data.monitorLayouts
+            if (typeof data.mirrored === "boolean") root.mirrored = data.mirrored
+            if (typeof data.countdownEnabled === "boolean") root.countdownEnabled = data.countdownEnabled
+            if (typeof data.showGuide === "boolean") root.showGuide = data.showGuide
+            // Honor an explicitly saved Private preference even when the file
+            // predates the current schema. Only default it for files that never
+            // stored the setting at all.
+            const hasSavedPrivate = typeof data.hideInCapture === "boolean"
+            const legacySettings = typeof data.settingsVersion !== "number" || data.settingsVersion < root.settingsSchemaVersion
+            if (hasSavedPrivate) root.hideInCapture = data.hideInCapture
+            else if (legacySettings) root.hideInCapture = false
+          } catch (e) {}
+        }
+      } else if (bytes > root.maxSettingsBytes) {
+        console.warn("Teleprompter: settings file exceeded " + root.maxSettingsBytes + " bytes and was ignored")
       }
-      root.settingsLoaded = true
-    }
-    onLoadFailed: {
       root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
       root.settingsLoaded = true
     }
+
+    // Fallback for a process that fails to start (never emits exited).
+    onRunningChanged: {
+      if (!running && !root.settingsLoaded) {
+        root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
+        root.settingsLoaded = true
+      }
+    }
+  }
+
+  Component.onCompleted: {
+    root.loadScript()
+    root.loadSettings()
   }
 
   Timer {
@@ -324,6 +380,19 @@ Item {
 
   function clamp(value, minVal, maxVal) {
     return Math.max(minVal, Math.min(maxVal, value))
+  }
+
+  function loadScript() {
+    if (scriptReader.running) {
+      root.scriptReadPending = true
+      return
+    }
+    scriptReader.running = true
+  }
+
+  function loadSettings() {
+    if (settingsReader.running) return
+    settingsReader.running = true
   }
 
   function screenByName(name) {
@@ -515,8 +584,20 @@ Item {
   }
 
   function wordCount(text) {
-    const trimmed = String(text || "").trim()
-    return trimmed ? trimmed.split(/\s+/).length : 0
+    const s = String(text || "")
+    let count = 0
+    let inWord = false
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i)
+      const isSpace = c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 0x00A0
+      if (isSpace) {
+        inWord = false
+      } else if (!inWord) {
+        count += 1
+        inWord = true
+      }
+    }
+    return count
   }
 
   function startPlayback() {
@@ -570,7 +651,7 @@ Item {
     root.mappedNamespace = root.hideInCapture ? "omarchy-teleprompter" : "omarchy-teleprompter-visible"
     root.opened = true
     root.editing = false
-    scriptFile.reload()
+    root.loadScript()
     // Defer layout animations until after the initial frame so opening does not slide in from (0, 0).
     Qt.callLater(function() {
       if (root.opened) root.layoutTransitionsReady = true
@@ -610,9 +691,11 @@ Item {
   }
 
   function saveScript(newText) {
-    if (newText.trim().length > 0) {
-      root.scriptText = newText
-      scriptFile.setText(newText)
+    const text = String(newText || "")
+    const bounded = text.length > root.maxScriptBytes ? text.slice(0, root.maxScriptBytes) : text
+    if (bounded.trim().length > 0) {
+      root.scriptText = bounded
+      scriptFile.setText(bounded)
     }
     root.editing = false
     scrollTimer.resetScroll()
@@ -1202,6 +1285,14 @@ Item {
           wrapMode: TextEdit.Wrap
           padding: 10
           selectByMouse: true
+          onTextChanged: {
+            if (text.length > root.maxScriptBytes) {
+              const capped = text.slice(0, root.maxScriptBytes)
+              const pos = Math.min(cursorPosition, capped.length)
+              text = capped
+              cursorPosition = pos
+            }
+          }
           background: Rectangle {
             color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
             border.width: 1
